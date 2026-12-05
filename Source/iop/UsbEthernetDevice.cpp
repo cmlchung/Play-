@@ -11,8 +11,10 @@
 #include "states/RegisterState.h"
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cstring>
 #include <functional>
+#include <random>
 #include <sstream>
 
 #ifndef _WIN32
@@ -79,6 +81,17 @@ namespace
 	constexpr uint32 DESCRIPTOR_EP1_OFFSET = 0x40;
 	constexpr uint32 DESCRIPTOR_EP2_OFFSET = 0x50;
 	constexpr uint32 DESCRIPTOR_EP3_OFFSET = 0x60;
+
+	constexpr uint8 TUNNEL_MAGIC[4] = {'P', 'L', 'E', 'T'};
+	constexpr uint8 TUNNEL_VERSION = 1;
+	constexpr uint32 TUNNEL_HEADER_SIZE = 10;      // 4 magic + 1 version + 1 count + 4 senderId
+	constexpr uint32 TUNNEL_ENTRY_HEADER_SIZE = 6; // 4 seq + 2 length
+	constexpr size_t TUNNEL_MAX_HISTORY = 3;       // newest frame + up to 2 previous frames
+	constexpr size_t TUNNEL_MAX_BUNDLE_BYTES = 1400;
+	constexpr size_t MAX_RX_QUEUE_SIZE = 256;
+	constexpr int32 RX_POLL_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 2000;  // ~0.5 ms
+	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 200; // ~5 ms
+	constexpr uint8 TX_IDLE_REPEAT_COUNT = 2;
 }
 
 CEthernetUsbDevice::CEthernetUsbDevice(CIopBios& bios, uint8* ram)
@@ -96,6 +109,14 @@ CEthernetUsbDevice::CEthernetUsbDevice(CIopBios& bios, uint8* ram)
 		hostByte = static_cast<uint8>(hostHash & 0xFF);
 	}
 	uint8 mac[6] = {0x00, 0x04, 0xA3, 0x24, hostByte, static_cast<uint8>(0x10 + nodeIndex)};
+
+	std::random_device rd;
+	uint64 nowTicks = static_cast<uint64>(std::chrono::steady_clock::now().time_since_epoch().count());
+	m_senderId = static_cast<uint32>(rd()) ^ static_cast<uint32>(nowTicks) ^ (static_cast<uint32>(m_localPort) << 16) ^ (static_cast<uint32>(hostByte) << 8);
+	if(m_senderId == 0)
+	{
+		m_senderId = 1;
+	}
 
 	memcpy(&m_regs[REG_ETH_ID0], mac, sizeof(mac));
 	m_regs[REG_ETH_CTRL1] = 0x08;
@@ -208,6 +229,10 @@ void CEthernetUsbDevice::InitSocket()
 
 	int broadcastEnable = 1;
 	setsockopt(m_socket, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcastEnable), sizeof(broadcastEnable));
+
+	int sockBufSize = 262144;
+	setsockopt(m_socket, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&sockBufSize), sizeof(sockBufSize));
+	setsockopt(m_socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sockBufSize), sizeof(sockBufSize));
 
 #ifdef _WIN32
 	u_long nonBlocking = 1;
@@ -326,7 +351,23 @@ const char* CEthernetUsbDevice::GetLldName() const
 
 void CEthernetUsbDevice::CountTicks(uint32 ticks)
 {
-	PollSocket();
+	m_rxTicks -= static_cast<int32>(ticks);
+	if(m_rxTicks <= 0)
+	{
+		m_rxTicks = RX_POLL_INTERVAL_TICKS;
+		PollSocket();
+	}
+
+	if(m_txRepeatRemaining > 0 && !m_lastTxPacket.empty())
+	{
+		m_txRepeatTicks -= static_cast<int32>(ticks);
+		if(m_txRepeatTicks <= 0)
+		{
+			SendUdpDatagram(m_lastTxPacket.data(), static_cast<uint32>(m_lastTxPacket.size()));
+			m_txRepeatRemaining--;
+			m_txRepeatTicks = (m_txRepeatRemaining > 0) ? TX_REPEAT_INTERVAL_TICKS : 0;
+		}
+	}
 
 	if(!m_pendingCallbacks.empty())
 	{
@@ -666,14 +707,12 @@ void CEthernetUsbDevice::UpdatePhyOperation()
 	}
 }
 
-void CEthernetUsbDevice::SendFrameToNetwork(const uint8* frameData, uint32 frameSize)
+void CEthernetUsbDevice::SendUdpDatagram(const uint8* data, uint32 size)
 {
-	if(m_socket == INVALID_SOCKET || frameSize == 0)
+	if(m_socket == INVALID_SOCKET || size == 0)
 	{
 		return;
 	}
-
-
 
 	if(m_targets.empty())
 	{
@@ -689,7 +728,7 @@ void CEthernetUsbDevice::SendFrameToNetwork(const uint8* frameData, uint32 frame
 			destAddr.sin_family = AF_INET;
 			destAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			destAddr.sin_port = htons(targetPort);
-			sendto(m_socket, reinterpret_cast<const char*>(frameData), static_cast<int>(frameSize), 0,
+			sendto(m_socket, reinterpret_cast<const char*>(data), static_cast<int>(size), 0,
 			       reinterpret_cast<const sockaddr*>(&destAddr), sizeof(destAddr));
 		}
 		return;
@@ -697,29 +736,166 @@ void CEthernetUsbDevice::SendFrameToNetwork(const uint8* frameData, uint32 frame
 
 	for(const auto& target : m_targets)
 	{
-		if(target.port != 0)
-		{
-			sockaddr_in destAddr = {};
-			destAddr.sin_family = AF_INET;
-			destAddr.sin_addr.s_addr = target.addr;
-			destAddr.sin_port = htons(target.port);
-			sendto(m_socket, reinterpret_cast<const char*>(frameData), static_cast<int>(frameSize), 0,
-			       reinterpret_cast<const sockaddr*>(&destAddr), sizeof(destAddr));
-		}
-		else
+		if(target.port == 0 && target.addr == htonl(INADDR_LOOPBACK))
 		{
 			for(uint16 offset = 0; offset < m_maxNodes; offset++)
 			{
 				uint16 targetPort = m_basePort + offset;
+				if(targetPort == m_localPort)
+				{
+					continue;
+				}
 				sockaddr_in destAddr = {};
 				destAddr.sin_family = AF_INET;
 				destAddr.sin_addr.s_addr = target.addr;
 				destAddr.sin_port = htons(targetPort);
-				sendto(m_socket, reinterpret_cast<const char*>(frameData), static_cast<int>(frameSize), 0,
+				sendto(m_socket, reinterpret_cast<const char*>(data), static_cast<int>(size), 0,
 				       reinterpret_cast<const sockaddr*>(&destAddr), sizeof(destAddr));
 			}
+			continue;
 		}
+
+		sockaddr_in destAddr = {};
+		destAddr.sin_family = AF_INET;
+		destAddr.sin_addr.s_addr = target.addr;
+		destAddr.sin_port = htons(target.port != 0 ? target.port : m_basePort);
+		sendto(m_socket, reinterpret_cast<const char*>(data), static_cast<int>(size), 0,
+		       reinterpret_cast<const sockaddr*>(&destAddr), sizeof(destAddr));
 	}
+}
+
+void CEthernetUsbDevice::SendFrameToNetwork(const uint8* frameData, uint32 frameSize)
+{
+	if(m_socket == INVALID_SOCKET || frameSize == 0 || frameSize > 0xFFFF)
+	{
+		return;
+	}
+
+	m_txSeq++;
+	TX_HISTORY_ENTRY entry;
+	entry.seq = m_txSeq;
+	entry.frame.assign(frameData, frameData + frameSize);
+	m_txHistory.push_back(std::move(entry));
+	while(m_txHistory.size() > TUNNEL_MAX_HISTORY)
+	{
+		m_txHistory.pop_front();
+	}
+
+	// Always include newest frame; piggyback preceding frames while staying within MTU
+	size_t firstIdx = m_txHistory.size() - 1;
+	size_t totalSize = TUNNEL_HEADER_SIZE + TUNNEL_ENTRY_HEADER_SIZE + m_txHistory[firstIdx].frame.size();
+	while(firstIdx > 0)
+	{
+		size_t prevSize = TUNNEL_ENTRY_HEADER_SIZE + m_txHistory[firstIdx - 1].frame.size();
+		if(totalSize + prevSize > TUNNEL_MAX_BUNDLE_BYTES)
+		{
+			break;
+		}
+		totalSize += prevSize;
+		firstIdx--;
+	}
+
+	uint8 frameCount = static_cast<uint8>(m_txHistory.size() - firstIdx);
+	m_lastTxPacket.clear();
+	m_lastTxPacket.reserve(totalSize);
+
+	m_lastTxPacket.insert(m_lastTxPacket.end(), std::begin(TUNNEL_MAGIC), std::end(TUNNEL_MAGIC));
+	m_lastTxPacket.push_back(TUNNEL_VERSION);
+	m_lastTxPacket.push_back(frameCount);
+	m_lastTxPacket.push_back(static_cast<uint8>(m_senderId & 0xFF));
+	m_lastTxPacket.push_back(static_cast<uint8>((m_senderId >> 8) & 0xFF));
+	m_lastTxPacket.push_back(static_cast<uint8>((m_senderId >> 16) & 0xFF));
+	m_lastTxPacket.push_back(static_cast<uint8>((m_senderId >> 24) & 0xFF));
+
+	for(size_t i = firstIdx; i < m_txHistory.size(); i++)
+	{
+		const auto& hist = m_txHistory[i];
+		uint16 len = static_cast<uint16>(hist.frame.size());
+		m_lastTxPacket.push_back(static_cast<uint8>(hist.seq & 0xFF));
+		m_lastTxPacket.push_back(static_cast<uint8>((hist.seq >> 8) & 0xFF));
+		m_lastTxPacket.push_back(static_cast<uint8>((hist.seq >> 16) & 0xFF));
+		m_lastTxPacket.push_back(static_cast<uint8>((hist.seq >> 24) & 0xFF));
+		m_lastTxPacket.push_back(static_cast<uint8>(len & 0xFF));
+		m_lastTxPacket.push_back(static_cast<uint8>((len >> 8) & 0xFF));
+		m_lastTxPacket.insert(m_lastTxPacket.end(), hist.frame.begin(), hist.frame.end());
+	}
+
+	SendUdpDatagram(m_lastTxPacket.data(), static_cast<uint32>(m_lastTxPacket.size()));
+	m_txRepeatTicks = TX_REPEAT_INTERVAL_TICKS;
+	m_txRepeatRemaining = TX_IDLE_REPEAT_COUNT;
+}
+
+bool CEthernetUsbDevice::ShouldAcceptSeq(uint32 senderId, uint32 seq)
+{
+	auto& state = m_peerRxStates[senderId];
+	if(!state.initialized)
+	{
+		state.initialized = true;
+		state.maxSeq = seq;
+		state.seenMask = 1ULL;
+		return true;
+	}
+
+	int32 diff = static_cast<int32>(seq - state.maxSeq);
+	if(diff > 0)
+	{
+		if(diff >= 64)
+		{
+			state.seenMask = 1ULL;
+		}
+		else
+		{
+			state.seenMask = (state.seenMask << diff) | 1ULL;
+		}
+		state.maxSeq = seq;
+		return true;
+	}
+
+	if(diff <= -64)
+	{
+		return false;
+	}
+
+	uint32 age = static_cast<uint32>(-diff);
+	uint64 bit = 1ULL << age;
+	if((state.seenMask & bit) != 0)
+	{
+		return false;
+	}
+	state.seenMask |= bit;
+	return true;
+}
+
+void CEthernetUsbDevice::EnqueueReceivedFrame(const uint8* frameData, uint32 frameSize)
+{
+	if(frameSize < 14)
+	{
+		return;
+	}
+
+	// Drop self-echoed frames (e.g., from LAN subnet broadcast)
+	if(memcmp(frameData + 6, &m_regs[REG_ETH_ID0], 6) == 0)
+	{
+		return;
+	}
+
+	// Filter frames if not in promiscuous mode (EthCtrl2 bit 2 = promiscuous, bit 1 = all multicast)
+	bool promiscuous = (m_regs[REG_ETH_CTRL2] & 0x04) != 0;
+	bool isBroadcast = (frameData[0] == 0xFF && frameData[1] == 0xFF && frameData[2] == 0xFF &&
+	                    frameData[3] == 0xFF && frameData[4] == 0xFF && frameData[5] == 0xFF);
+	bool isMulticast = (frameData[0] & 0x01) != 0;
+	bool isUnicastMatch = (memcmp(frameData, &m_regs[REG_ETH_ID0], 6) == 0);
+
+	if(!promiscuous && !isBroadcast && !isMulticast && !isUnicastMatch)
+	{
+		return;
+	}
+
+	if(m_rxQueue.size() >= MAX_RX_QUEUE_SIZE)
+	{
+		m_rxQueue.pop_front();
+	}
+	m_rxQueue.emplace_back(frameData, frameData + frameSize);
 }
 
 void CEthernetUsbDevice::PollSocket()
@@ -730,7 +906,10 @@ void CEthernetUsbDevice::PollSocket()
 	}
 
 	uint8 recvBuf[2048];
-	while(m_rxQueue.size() < 32)
+#ifdef _WIN32
+	int connResetRetries = 0;
+#endif
+	for(int packetCount = 0; packetCount < 128; packetCount++)
 	{
 		sockaddr_in srcAddr = {};
 		socklen_t srcAddrLen = sizeof(srcAddr);
@@ -738,32 +917,71 @@ void CEthernetUsbDevice::PollSocket()
 		                        reinterpret_cast<sockaddr*>(&srcAddr), &srcAddrLen);
 		if(received <= 0)
 		{
+#ifdef _WIN32
+			if(received == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET && connResetRetries++ < 16)
+			{
+				continue;
+			}
+#endif
 			break;
 		}
-		if(received < 14)
+
+		if(received >= static_cast<int>(TUNNEL_HEADER_SIZE) &&
+		   memcmp(recvBuf, TUNNEL_MAGIC, sizeof(TUNNEL_MAGIC)) == 0 &&
+		   recvBuf[4] == TUNNEL_VERSION)
 		{
-			continue;
+			uint8 frameCount = recvBuf[5];
+			uint32 senderId = static_cast<uint32>(recvBuf[6]) |
+			                  (static_cast<uint32>(recvBuf[7]) << 8) |
+			                  (static_cast<uint32>(recvBuf[8]) << 16) |
+			                  (static_cast<uint32>(recvBuf[9]) << 24);
+			if(senderId == m_senderId || frameCount == 0 || frameCount > TUNNEL_MAX_HISTORY)
+			{
+				continue;
+			}
+
+			size_t offset = TUNNEL_HEADER_SIZE;
+			bool valid = true;
+			for(uint8 i = 0; i < frameCount; i++)
+			{
+				if(offset + TUNNEL_ENTRY_HEADER_SIZE > static_cast<size_t>(received))
+				{
+					valid = false;
+					break;
+				}
+				uint16 frameLen = static_cast<uint16>(recvBuf[offset + 4] | (recvBuf[offset + 5] << 8));
+				offset += TUNNEL_ENTRY_HEADER_SIZE;
+				if(frameLen == 0 || offset + frameLen > static_cast<size_t>(received))
+				{
+					valid = false;
+					break;
+				}
+				offset += frameLen;
+			}
+
+			if(valid && offset == static_cast<size_t>(received))
+			{
+				offset = TUNNEL_HEADER_SIZE;
+				for(uint8 i = 0; i < frameCount; i++)
+				{
+					uint32 seq = static_cast<uint32>(recvBuf[offset]) |
+					             (static_cast<uint32>(recvBuf[offset + 1]) << 8) |
+					             (static_cast<uint32>(recvBuf[offset + 2]) << 16) |
+					             (static_cast<uint32>(recvBuf[offset + 3]) << 24);
+					uint16 frameLen = static_cast<uint16>(recvBuf[offset + 4] | (recvBuf[offset + 5] << 8));
+					offset += TUNNEL_ENTRY_HEADER_SIZE;
+					if(ShouldAcceptSeq(senderId, seq))
+					{
+						EnqueueReceivedFrame(recvBuf + offset, frameLen);
+					}
+					offset += frameLen;
+				}
+				continue;
+			}
 		}
 
-		// Drop self-echoed frames (e.g., from LAN subnet broadcast)
-		if(memcmp(recvBuf + 6, &m_regs[REG_ETH_ID0], 6) == 0)
-		{
-			continue;
-		}
-
-		// Filter frames if not in promiscuous mode (EthCtrl2 bit 2 = promiscuous, bit 1 = all multicast)
-		bool promiscuous = (m_regs[REG_ETH_CTRL2] & 0x04) != 0;
-		bool isBroadcast = (recvBuf[0] == 0xFF && recvBuf[1] == 0xFF && recvBuf[2] == 0xFF &&
-		                    recvBuf[3] == 0xFF && recvBuf[4] == 0xFF && recvBuf[5] == 0xFF);
-		bool isMulticast = (recvBuf[0] & 0x01) != 0;
-		bool isUnicastMatch = (memcmp(recvBuf, &m_regs[REG_ETH_ID0], 6) == 0);
-
-		if(!promiscuous && !isBroadcast && !isMulticast && !isUnicastMatch)
-		{
-			continue;
-		}
-
-		m_rxQueue.emplace_back(recvBuf, recvBuf + received);
+		// Legacy fallback: raw Ethernet frame
+		EnqueueReceivedFrame(recvBuf, static_cast<uint32>(received));
 	}
 }
 

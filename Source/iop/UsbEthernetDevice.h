@@ -4,6 +4,7 @@
 #include "SocketDef.h"
 #include <array>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 
 class CIopBios;
@@ -68,6 +69,9 @@ namespace Iop
 		void CloseSocket();
 		void PollSocket();
 		void SendFrameToNetwork(const uint8* frameData, uint32 frameSize);
+		void SendUdpDatagram(const uint8* data, uint32 size);
+		void EnqueueReceivedFrame(const uint8* frameData, uint32 frameSize);
+		bool ShouldAcceptSeq(uint32 senderId, uint32 seq);
 		void CompleteRxTransfer(const std::vector<uint8>& frameData);
 		void HandleControlTransfer(uint32 bufferPtr, uint32 size, uint32 optionPtr, uint32 doneCb, uint32 arg);
 		void UpdateEepromRead();
@@ -97,10 +101,31 @@ namespace Iop
 			uint16 port = 0;
 		};
 
+		struct TX_HISTORY_ENTRY
+		{
+			uint32 seq = 0;
+			std::vector<uint8> frame;
+		};
+
+		struct PEER_RX_STATE
+		{
+			bool initialized = false;
+			uint32 maxSeq = 0;
+			uint64 seenMask = 0;
+		};
+
 		SOCKET m_socket = INVALID_SOCKET;
 		uint16 m_localPort = 0;
 		uint16 m_basePort = 12460;
 		uint16 m_maxNodes = 4;
 		std::vector<TARGET_ENDPOINT> m_targets;
+
+		uint32 m_senderId = 0;
+		uint32 m_txSeq = 0;
+		std::deque<TX_HISTORY_ENTRY> m_txHistory;
+		std::vector<uint8> m_lastTxPacket;
+		int32 m_txRepeatTicks = 0;
+		uint8 m_txRepeatRemaining = 0;
+		std::unordered_map<uint32, PEER_RX_STATE> m_peerRxStates;
 	};
 }
