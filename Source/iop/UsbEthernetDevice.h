@@ -69,6 +69,7 @@ namespace Iop
 		void CloseSocket();
 		void PollSocket();
 		void SendFrameToNetwork(const uint8* frameData, uint32 frameSize);
+		void SendKeepalive();
 		void SendUdpDatagram(const uint8* data, uint32 size);
 		void EnqueueReceivedFrame(const uint8* frameData, uint32 frameSize);
 		bool ShouldAcceptSeq(uint32 senderId, uint32 seq);
@@ -112,6 +113,7 @@ namespace Iop
 			bool initialized = false;
 			uint32 maxSeq = 0;
 			uint64 seenMask = 0;
+			uint64 lastUsed = 0;
 		};
 
 		SOCKET m_socket = INVALID_SOCKET;
@@ -126,6 +128,8 @@ namespace Iop
 		std::vector<uint8> m_lastTxPacket;
 		int32 m_txRepeatTicks = 0;
 		uint8 m_txRepeatRemaining = 0;
+		int32 m_keepaliveTicks = 0;
+		uint64 m_peerRxUseCounter = 0;
 		std::unordered_map<uint32, PEER_RX_STATE> m_peerRxStates;
 	};
 }

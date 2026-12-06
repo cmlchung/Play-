@@ -89,8 +89,10 @@ namespace
 	constexpr size_t TUNNEL_MAX_HISTORY = 3;       // newest frame + up to 2 previous frames
 	constexpr size_t TUNNEL_MAX_BUNDLE_BYTES = 1400;
 	constexpr size_t MAX_RX_QUEUE_SIZE = 256;
+	constexpr size_t MAX_PEER_RX_STATES = 16;
 	constexpr int32 RX_POLL_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 2000;  // ~0.5 ms
 	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 200; // ~5 ms
+	constexpr int32 TX_KEEPALIVE_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ;    // ~1 s
 	constexpr uint8 TX_IDLE_REPEAT_COUNT = 2;
 }
 
@@ -117,6 +119,9 @@ CEthernetUsbDevice::CEthernetUsbDevice(CIopBios& bios, uint8* ram)
 	{
 		m_senderId = 1;
 	}
+
+	SendKeepalive();
+	m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
 
 	memcpy(&m_regs[REG_ETH_ID0], mac, sizeof(mac));
 	m_regs[REG_ETH_CTRL1] = 0x08;
@@ -369,6 +374,16 @@ void CEthernetUsbDevice::CountTicks(uint32 ticks)
 		}
 	}
 
+	if(!m_targets.empty())
+	{
+		m_keepaliveTicks -= static_cast<int32>(ticks);
+		if(m_keepaliveTicks <= 0)
+		{
+			m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
+			SendKeepalive();
+		}
+	}
+
 	if(!m_pendingCallbacks.empty())
 	{
 		auto cb = m_pendingCallbacks.front();
@@ -405,6 +420,9 @@ void CEthernetUsbDevice::CountTicks(uint32 ticks)
 
 void CEthernetUsbDevice::OnLldRegistered()
 {
+	SendKeepalive();
+	m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
+
 	if(m_descriptorMemPtr == 0)
 	{
 		m_descriptorMemPtr = m_bios.GetSysmem()->AllocateMemory(0x100, 0, 0);
@@ -707,6 +725,25 @@ void CEthernetUsbDevice::UpdatePhyOperation()
 	}
 }
 
+void CEthernetUsbDevice::SendKeepalive()
+{
+	if(m_socket == INVALID_SOCKET || m_targets.empty() || m_senderId == 0)
+	{
+		return;
+	}
+
+	uint8 pkt[TUNNEL_HEADER_SIZE];
+	memcpy(pkt, TUNNEL_MAGIC, sizeof(TUNNEL_MAGIC));
+	pkt[4] = TUNNEL_VERSION;
+	pkt[5] = 0; // frameCount = 0 (keepalive / relay registration)
+	pkt[6] = static_cast<uint8>(m_senderId & 0xFF);
+	pkt[7] = static_cast<uint8>((m_senderId >> 8) & 0xFF);
+	pkt[8] = static_cast<uint8>((m_senderId >> 16) & 0xFF);
+	pkt[9] = static_cast<uint8>((m_senderId >> 24) & 0xFF);
+
+	SendUdpDatagram(pkt, sizeof(pkt));
+}
+
 void CEthernetUsbDevice::SendUdpDatagram(const uint8* data, uint32 size)
 {
 	if(m_socket == INVALID_SOCKET || size == 0)
@@ -827,14 +864,30 @@ void CEthernetUsbDevice::SendFrameToNetwork(const uint8* frameData, uint32 frame
 
 bool CEthernetUsbDevice::ShouldAcceptSeq(uint32 senderId, uint32 seq)
 {
-	auto& state = m_peerRxStates[senderId];
-	if(!state.initialized)
+	auto it = m_peerRxStates.find(senderId);
+	if(it == m_peerRxStates.end())
 	{
-		state.initialized = true;
-		state.maxSeq = seq;
-		state.seenMask = 1ULL;
+		if(m_peerRxStates.size() >= MAX_PEER_RX_STATES)
+		{
+			auto lruIt = std::min_element(m_peerRxStates.begin(), m_peerRxStates.end(),
+			                              [](const auto& a, const auto& b) { return a.second.lastUsed < b.second.lastUsed; });
+			if(lruIt != m_peerRxStates.end())
+			{
+				m_peerRxStates.erase(lruIt);
+			}
+		}
+
+		PEER_RX_STATE newState;
+		newState.initialized = true;
+		newState.maxSeq = seq;
+		newState.seenMask = 1ULL;
+		newState.lastUsed = ++m_peerRxUseCounter;
+		m_peerRxStates.emplace(senderId, newState);
 		return true;
 	}
+
+	auto& state = it->second;
+	state.lastUsed = ++m_peerRxUseCounter;
 
 	int32 diff = static_cast<int32>(seq - state.maxSeq);
 	if(diff > 0)
