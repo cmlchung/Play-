@@ -91,6 +91,7 @@ namespace
 	constexpr size_t MAX_RX_QUEUE_SIZE = 256;
 	constexpr int32 RX_POLL_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 2000;  // ~0.5 ms
 	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 200; // ~5 ms
+	constexpr int32 TX_KEEPALIVE_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ;    // ~1 s
 	constexpr uint8 TX_IDLE_REPEAT_COUNT = 2;
 }
 
@@ -117,6 +118,9 @@ CEthernetUsbDevice::CEthernetUsbDevice(CIopBios& bios, uint8* ram)
 	{
 		m_senderId = 1;
 	}
+
+	SendKeepalive();
+	m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
 
 	memcpy(&m_regs[REG_ETH_ID0], mac, sizeof(mac));
 	m_regs[REG_ETH_CTRL1] = 0x08;
@@ -369,6 +373,16 @@ void CEthernetUsbDevice::CountTicks(uint32 ticks)
 		}
 	}
 
+	if(!m_targets.empty())
+	{
+		m_keepaliveTicks -= static_cast<int32>(ticks);
+		if(m_keepaliveTicks <= 0)
+		{
+			m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
+			SendKeepalive();
+		}
+	}
+
 	if(!m_pendingCallbacks.empty())
 	{
 		auto cb = m_pendingCallbacks.front();
@@ -405,6 +419,9 @@ void CEthernetUsbDevice::CountTicks(uint32 ticks)
 
 void CEthernetUsbDevice::OnLldRegistered()
 {
+	SendKeepalive();
+	m_keepaliveTicks = TX_KEEPALIVE_INTERVAL_TICKS;
+
 	if(m_descriptorMemPtr == 0)
 	{
 		m_descriptorMemPtr = m_bios.GetSysmem()->AllocateMemory(0x100, 0, 0);
@@ -705,6 +722,25 @@ void CEthernetUsbDevice::UpdatePhyOperation()
 		m_phyRegs[regAddr] = val;
 		m_regs[REG_PHY_CTRL] = (ctrl & ~PHY_WRITE) | PHY_DONE;
 	}
+}
+
+void CEthernetUsbDevice::SendKeepalive()
+{
+	if(m_socket == INVALID_SOCKET || m_targets.empty() || m_senderId == 0)
+	{
+		return;
+	}
+
+	uint8 pkt[TUNNEL_HEADER_SIZE];
+	memcpy(pkt, TUNNEL_MAGIC, sizeof(TUNNEL_MAGIC));
+	pkt[4] = TUNNEL_VERSION;
+	pkt[5] = 0; // frameCount = 0 (keepalive / relay registration)
+	pkt[6] = static_cast<uint8>(m_senderId & 0xFF);
+	pkt[7] = static_cast<uint8>((m_senderId >> 8) & 0xFF);
+	pkt[8] = static_cast<uint8>((m_senderId >> 16) & 0xFF);
+	pkt[9] = static_cast<uint8>((m_senderId >> 24) & 0xFF);
+
+	SendUdpDatagram(pkt, sizeof(pkt));
 }
 
 void CEthernetUsbDevice::SendUdpDatagram(const uint8* data, uint32 size)
