@@ -6,18 +6,23 @@ CFrameLimiter::CFrameLimiter()
 {
 #ifdef _WIN32
 	timeBeginPeriod(1);
-	m_timer = CreateWaitableTimer(NULL, TRUE, NULL);
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+	m_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 #endif
-	for(uint32 i = 0; i < MAX_FRAMETIMES; i++)
+	if(m_timer == NULL)
 	{
-		m_frameTimes[i] = std::chrono::microseconds(0);
+		m_timer = CreateWaitableTimer(NULL, TRUE, NULL);
 	}
+#endif
 }
 
 CFrameLimiter::~CFrameLimiter()
 {
 #ifdef _WIN32
-	CloseHandle(m_timer);
+	if(m_timer != NULL)
+	{
+		CloseHandle(m_timer);
+	}
 	timeEndPeriod(1);
 #endif
 }
@@ -25,64 +30,82 @@ CFrameLimiter::~CFrameLimiter()
 void CFrameLimiter::BeginFrame()
 {
 	assert(!m_frameStarted);
-	m_lastFrameTime = std::chrono::high_resolution_clock::now();
+	if(!m_hasDeadline)
+	{
+		m_nextFrameTime = std::chrono::steady_clock::now();
+		m_hasDeadline = true;
+	}
 	m_frameStarted = true;
 }
 
 void CFrameLimiter::EndFrame()
 {
 	assert(m_frameStarted);
+	m_frameStarted = false;
 
-	//Add current frame time to array
+	if(m_minFrameDuration.count() <= 0)
 	{
-		auto currentFrameTime = std::chrono::high_resolution_clock::now();
-		auto frameDuration = std::chrono::duration_cast<std::chrono::microseconds>(currentFrameTime - m_lastFrameTime);
-		m_frameTimes[m_frameTimeIndex++] = frameDuration;
-		m_frameTimeIndex %= MAX_FRAMETIMES;
+		m_hasDeadline = false;
+		return;
 	}
 
-	//Compute average frame time
-	std::chrono::microseconds averageFrameTime = std::chrono::microseconds(0);
-	for(uint32 i = 0; i < MAX_FRAMETIMES; i++)
+	auto now = std::chrono::steady_clock::now();
+	if(!m_hasDeadline)
 	{
-		averageFrameTime += m_frameTimes[i];
+		m_nextFrameTime = now + m_minFrameDuration;
+		m_hasDeadline = true;
 	}
-	averageFrameTime /= MAX_FRAMETIMES;
-
-	if(averageFrameTime < m_minFrameDuration)
+	else
 	{
-		auto delay = m_minFrameDuration - averageFrameTime;
+		m_nextFrameTime += m_minFrameDuration;
+	}
+
+	// Allow small timer overshoot (~4 ms) to average out to exact FPS,
+	// but resync immediately after stalls/pauses/netplay hitches so we never
+	// burst above target FPS and overfill the audio queue.
+	constexpr auto maxSlack = std::chrono::milliseconds(4);
+	if(now > m_nextFrameTime)
+	{
+		if((now - m_nextFrameTime) > maxSlack)
+		{
+			m_nextFrameTime = now;
+		}
+		return;
+	}
+
+	auto delay = m_nextFrameTime - now;
 #ifdef _WIN32
+	if(m_timer != NULL)
+	{
+		int64 wait100ns = delay.count() / 100;
+		if(wait100ns > 0)
 		{
 			LARGE_INTEGER ft = {};
-			ft.QuadPart = -static_cast<int64>(delay.count() * 10);
+			ft.QuadPart = -wait100ns;
 			SetWaitableTimer(m_timer, &ft, 0, NULL, NULL, 0);
 			WaitForSingleObject(m_timer, INFINITE);
 		}
-#elif defined(__APPLE__) || defined(__EMSCRIPTEN__)
-		//Sleeping for the whole delay on some platforms doesn't provide a good enough resolution
-		auto currentTime = std::chrono::high_resolution_clock::now();
-		auto targetTime = currentTime + delay;
-		while(currentTime < targetTime)
-		{
-			std::this_thread::sleep_for(std::chrono::microseconds(250));
-			currentTime = std::chrono::high_resolution_clock::now();
-		}
-#else
-		std::this_thread::sleep_for(delay);
-#endif
 	}
-	m_frameStarted = false;
+#elif defined(__APPLE__) || defined(__EMSCRIPTEN__)
+	//Sleeping for the whole delay on some platforms doesn't provide a good enough resolution
+	while(std::chrono::steady_clock::now() < m_nextFrameTime)
+	{
+		std::this_thread::sleep_for(std::chrono::microseconds(250));
+	}
+#else
+	std::this_thread::sleep_for(delay);
+#endif
 }
 
 void CFrameLimiter::SetFrameRate(uint32 fps)
 {
 	if(fps == 0)
 	{
-		m_minFrameDuration = std::chrono::microseconds(0);
+		m_minFrameDuration = std::chrono::nanoseconds(0);
 	}
 	else
 	{
-		m_minFrameDuration = std::chrono::microseconds(1000000 / fps);
+		m_minFrameDuration = std::chrono::nanoseconds(1000000000LL / fps);
 	}
+	m_hasDeadline = false;
 }

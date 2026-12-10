@@ -19,19 +19,12 @@ public:
 	void SetFrameRate(uint32);
 
 private:
-	typedef std::chrono::high_resolution_clock::time_point TimePoint;
+	typedef std::chrono::steady_clock::time_point TimePoint;
 
-	enum
-	{
-		MAX_FRAMETIMES = 4,
-	};
-
-	std::chrono::microseconds m_frameTimes[MAX_FRAMETIMES];
-	uint32 m_frameTimeIndex = 0;
-
-	std::chrono::microseconds m_minFrameDuration = std::chrono::microseconds(0);
+	std::chrono::nanoseconds m_minFrameDuration = std::chrono::nanoseconds(0);
 	bool m_frameStarted = false;
-	TimePoint m_lastFrameTime;
+	bool m_hasDeadline = false;
+	TimePoint m_nextFrameTime;
 
 #ifdef _WIN32
 	HANDLE m_timer = 0;

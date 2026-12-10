@@ -58,15 +58,22 @@ void CSH_WaveOut::DestroyWaveOut()
 	assert(m_waveOut != NULL);
 
 	waveOutReset(m_waveOut);
-	waveOutClose(m_waveOut);
 	for(unsigned int i = 0; i < MAX_BUFFERS; i++)
 	{
 		WAVEHDR& buffer(m_buffer[i]);
+		if(buffer.dwFlags & WHDR_PREPARED)
+		{
+			waveOutUnprepareHeader(m_waveOut, &buffer, sizeof(WAVEHDR));
+		}
 		if(buffer.lpData != NULL)
 		{
 			delete[] buffer.lpData;
+			buffer.lpData = NULL;
 		}
+		buffer.dwBufferLength = 0;
+		buffer.dwFlags = WHDR_DONE;
 	}
+	waveOutClose(m_waveOut);
 
 	m_waveOut = NULL;
 }
@@ -111,6 +118,19 @@ void CSH_WaveOut::Reset()
 
 void CSH_WaveOut::RecycleBuffers()
 {
+	if(m_waveOut == NULL) return;
+	for(unsigned int i = 0; i < MAX_BUFFERS; i++)
+	{
+		WAVEHDR& buffer(m_buffer[i]);
+		if((buffer.dwFlags & WHDR_DONE) && (buffer.dwFlags & WHDR_PREPARED))
+		{
+			waveOutUnprepareHeader(m_waveOut, &buffer, sizeof(WAVEHDR));
+			buffer.dwFlags = WHDR_DONE;
+			delete[] buffer.lpData;
+			buffer.lpData = NULL;
+			buffer.dwBufferLength = 0;
+		}
+	}
 }
 
 bool CSH_WaveOut::HasFreeBuffers()
@@ -120,6 +140,32 @@ bool CSH_WaveOut::HasFreeBuffers()
 
 void CSH_WaveOut::Write(int16* buffer, unsigned int sampleCount, unsigned int sampleRate)
 {
+	if(m_waveOut == NULL || sampleCount == 0) return;
+
+	size_t bufferSize = sampleCount * sizeof(int16);
+
+	// Cap total queued playback latency (~220 ms, or at least 2 full buffers)
+	// so minor clock/frame drift cannot accumulate multi-second audio lag.
+	constexpr size_t MAX_QUEUED_MS = 220;
+	size_t maxQueuedBytes = (static_cast<size_t>(SAMPLE_RATE) * 2 * sizeof(int16) * MAX_QUEUED_MS) / 1000;
+	if(maxQueuedBytes < bufferSize * 2)
+	{
+		maxQueuedBytes = bufferSize * 2;
+	}
+
+	size_t queuedBytes = 0;
+	for(unsigned int i = 0; i < MAX_BUFFERS; i++)
+	{
+		if(!(m_buffer[i].dwFlags & WHDR_DONE))
+		{
+			queuedBytes += m_buffer[i].dwBufferLength;
+		}
+	}
+	if(queuedBytes > maxQueuedBytes)
+	{
+		return;
+	}
+
 	WAVEHDR* waveHeader = GetFreeBuffer();
 	if(waveHeader == NULL) return;
 
@@ -131,9 +177,7 @@ void CSH_WaveOut::Write(int16* buffer, unsigned int sampleCount, unsigned int sa
 		waveHeader->lpData = NULL;
 	}
 
-	size_t bufferSize = sampleCount * sizeof(int16);
-
-	waveHeader->dwBufferLength = bufferSize;
+	waveHeader->dwBufferLength = static_cast<DWORD>(bufferSize);
 	waveHeader->lpData = new CHAR[bufferSize];
 	memcpy(waveHeader->lpData, buffer, bufferSize);
 
