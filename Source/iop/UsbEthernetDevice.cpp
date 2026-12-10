@@ -91,7 +91,7 @@ namespace
 	constexpr size_t MAX_RX_QUEUE_SIZE = 256;
 	constexpr size_t MAX_PEER_RX_STATES = 16;
 	constexpr int32 RX_POLL_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 2000;  // ~0.5 ms
-	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 200; // ~5 ms
+	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 50;  // ~20 ms
 	constexpr int32 TX_KEEPALIVE_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ;    // ~1 s
 	constexpr uint8 TX_IDLE_REPEAT_COUNT = 2;
 }
