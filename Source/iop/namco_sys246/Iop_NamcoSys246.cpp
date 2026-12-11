@@ -331,14 +331,26 @@ void CSys246::ProcessJvsPacket(const uint8* input, uint8* output)
 			(*output++) = m_testButtonState;
 
 			//(*output++) = (m_jvsSystemButtonState == 0x03) ? 0x80 : 0;  //Test
-			(*output++) = static_cast<uint8>(m_jvsButtonState[0]);      //Player 1
-			(*output++) = static_cast<uint8>(m_jvsButtonState[0] >> 8); //Player 1
+			auto sampleJvsSwitches = [&](unsigned int p) -> uint16 {
+				const uint16 live = m_jvsButtonState[p];
+				const uint16 last = m_jvsLastReported[p];
+				const uint16 latched = static_cast<uint16>(~(live ^ last)) & m_jvsSawOpposite[p];
+				const uint16 out = live ^ latched;
+				m_jvsLastReported[p] = out;
+				m_jvsSawOpposite[p] = 0;
+				return out;
+			};
+
+			const uint16 p1Switches = sampleJvsSwitches(0);
+			(*output++) = static_cast<uint8>(p1Switches);      //Player 1
+			(*output++) = static_cast<uint8>(p1Switches >> 8); //Player 1
 			(*dstSize) += 4;
 
 			if(playerCount == 2)
 			{
-				(*output++) = static_cast<uint8>(m_jvsButtonState[1]);      //Player 2
-				(*output++) = static_cast<uint8>(m_jvsButtonState[1] >> 8); //Player 2
+				const uint16 p2Switches = sampleJvsSwitches(1);
+				(*output++) = static_cast<uint8>(p2Switches);      //Player 2
+				(*output++) = static_cast<uint8>(p2Switches >> 8); //Player 2
 				(*dstSize) += 2;
 			}
 		}
@@ -563,8 +575,17 @@ void CSys246::SetButtonState(unsigned int padNumber, PS2::CControllerInfo::BUTTO
 	{
 		static const uint16 drumPressValue = 0x200;
 
-		m_jvsButtonState[padNumber] &= ~m_jvsButtonBits[button];
-		m_jvsButtonState[padNumber] |= (pressed ? m_jvsButtonBits[button] : 0);
+		const uint16 bit = m_jvsButtonBits[button];
+		m_jvsButtonState[padNumber] &= ~bit;
+		m_jvsButtonState[padNumber] |= (pressed ? bit : 0);
+		if(bit != 0)
+		{
+			const bool wasReportedPressed = (m_jvsLastReported[padNumber] & bit) != 0;
+			if(pressed != wasReportedPressed)
+			{
+				m_jvsSawOpposite[padNumber] |= bit;
+			}
+		}
 
 		if(padNumber == 0)
 		{

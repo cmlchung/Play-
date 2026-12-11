@@ -7,6 +7,7 @@
 #include <atomic>
 #include <array>
 #include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <memory>
 #include <functional>
@@ -47,6 +48,7 @@ public:
 		virtual BINDINGTYPE GetBindingType() const = 0;
 		virtual const char* GetBindingTypeName() const = 0;
 		virtual uint32 GetValue() const = 0;
+		virtual uint32 PollValue(bool isAxis) const { return GetValue(); }
 		virtual void SetValue(uint32) = 0;
 		virtual std::string GetDescription(CInputBindingManager*) const = 0;
 
@@ -127,6 +129,7 @@ private:
 		std::string GetDescription(CInputBindingManager*) const override;
 
 		uint32 GetValue() const override;
+		uint32 PollValue(bool) const override;
 		void SetValue(uint32) override;
 
 		void Save(Framework::CConfig&, const char*) const override;
@@ -134,7 +137,10 @@ private:
 
 	private:
 		BINDINGTARGET m_binding;
+		mutable std::mutex m_stateMutex;
 		uint32 m_value = 0;
+		mutable bool m_lastPolledPressed = false;
+		mutable bool m_sawOpposite = false;
 	};
 
 	class CPovHatBinding : public CBinding
@@ -150,6 +156,7 @@ private:
 		std::string GetDescription(CInputBindingManager*) const override;
 
 		uint32 GetValue() const override;
+		uint32 PollValue(bool) const override;
 		void SetValue(uint32) override;
 
 		static void RegisterPreferences(Framework::CConfig&, const char*);
@@ -158,10 +165,14 @@ private:
 
 	private:
 		static int32 GetShortestDistanceBetweenAngles(int32, int32);
+		bool IsPressedForValue(uint32) const;
 
 		BINDINGTARGET m_binding;
 		uint32 m_refValue = 0;
+		mutable std::mutex m_stateMutex;
 		uint32 m_value = 0;
+		mutable bool m_lastPolledPressed = false;
+		mutable bool m_sawOpposite = false;
 	};
 
 	class CSimulatedAxisBinding : public CBinding

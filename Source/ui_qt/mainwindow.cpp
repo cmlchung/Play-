@@ -468,6 +468,7 @@ void MainWindow::on_actionExit_triggered()
 
 void MainWindow::keyPressEvent(QKeyEvent* event)
 {
+	if(event->isAutoRepeat()) return;
 	if((event->key() != Qt::Key_Escape) && m_qtKeyInputProvider)
 	{
 		m_qtKeyInputProvider->OnKeyPress(event->key());
@@ -476,6 +477,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event)
 
 void MainWindow::keyReleaseEvent(QKeyEvent* event)
 {
+	if(event->isAutoRepeat()) return;
 	if(event->key() == Qt::Key_Escape)
 	{
 		if(isFullScreen())

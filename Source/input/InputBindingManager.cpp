@@ -408,7 +408,13 @@ CInputBindingManager::CSimpleBinding::CSimpleBinding(const BINDINGTARGET& bindin
 void CInputBindingManager::CSimpleBinding::ProcessEvent(const BINDINGTARGET& target, uint32 value)
 {
 	if(m_binding != target) return;
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	bool pressed = (value != 0);
+	if(pressed != m_lastPolledPressed)
+	{
+		m_sawOpposite = true;
+	}
 }
 
 CInputBindingManager::BINDINGTYPE CInputBindingManager::CSimpleBinding::GetBindingType() const
@@ -423,12 +429,34 @@ const char* CInputBindingManager::CSimpleBinding::GetBindingTypeName() const
 
 uint32 CInputBindingManager::CSimpleBinding::GetValue() const
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	return m_value;
+}
+
+uint32 CInputBindingManager::CSimpleBinding::PollValue(bool isAxis) const
+{
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	if(isAxis)
+	{
+		return m_value;
+	}
+	bool live = (m_value != 0);
+	bool out = live;
+	if((live == m_lastPolledPressed) && m_sawOpposite)
+	{
+		out = !m_lastPolledPressed;
+	}
+	m_lastPolledPressed = out;
+	m_sawOpposite = false;
+	return out ? 1 : 0;
 }
 
 void CInputBindingManager::CSimpleBinding::SetValue(uint32 value)
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	m_lastPolledPressed = (value != 0);
+	m_sawOpposite = false;
 }
 
 std::string CInputBindingManager::CSimpleBinding::GetDescription(CInputBindingManager* bindingManager) const
@@ -494,7 +522,13 @@ void CInputBindingManager::CPovHatBinding::Load(Framework::CConfig& config, cons
 void CInputBindingManager::CPovHatBinding::ProcessEvent(const BINDINGTARGET& target, uint32 value)
 {
 	if(m_binding != target) return;
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	bool pressed = IsPressedForValue(value);
+	if(pressed != m_lastPolledPressed)
+	{
+		m_sawOpposite = true;
+	}
 }
 
 std::string CInputBindingManager::CPovHatBinding::GetDescription(CInputBindingManager* inputBindingManager) const
@@ -504,33 +538,54 @@ std::string CInputBindingManager::CPovHatBinding::GetDescription(CInputBindingMa
 	                     m_refValue);
 }
 
+bool CInputBindingManager::CPovHatBinding::IsPressedForValue(uint32 value) const
+{
+	if(value >= BINDINGTARGET::POVHAT_MAX) return false;
+	int32 normalizedRefValue = (m_refValue * 360) / BINDINGTARGET::POVHAT_MAX;
+	int32 normalizedValue = (value * 360) / BINDINGTARGET::POVHAT_MAX;
+	return GetShortestDistanceBetweenAngles(normalizedValue, normalizedRefValue) <= 45;
+}
+
 uint32 CInputBindingManager::CPovHatBinding::GetValue() const
 {
-	if(m_value >= BINDINGTARGET::POVHAT_MAX) return 0;
-	int32 normalizedRefValue = (m_refValue * 360) / BINDINGTARGET::POVHAT_MAX;
-	int32 normalizedValue = (m_value * 360) / BINDINGTARGET::POVHAT_MAX;
-	if(GetShortestDistanceBetweenAngles(normalizedValue, normalizedRefValue) <= 45)
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	return IsPressedForValue(m_value) ? 1 : 0;
+}
+
+uint32 CInputBindingManager::CPovHatBinding::PollValue(bool isAxis) const
+{
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	bool live = IsPressedForValue(m_value);
+	if(isAxis)
 	{
-		return 1;
+		return live ? 1 : 0;
 	}
-	else
+	bool out = live;
+	if((live == m_lastPolledPressed) && m_sawOpposite)
 	{
-		return 0;
+		out = !m_lastPolledPressed;
 	}
+	m_lastPolledPressed = out;
+	m_sawOpposite = false;
+	return out ? 1 : 0;
 }
 
 void CInputBindingManager::CPovHatBinding::SetValue(uint32 value)
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	if(value == 0)
 	{
 		//Using POVHAT_MAX will make GetValue return 0
 		m_value = BINDINGTARGET::POVHAT_MAX;
+		m_lastPolledPressed = false;
 	}
 	else
 	{
 		//Using refValue will make GetValue return 1
 		m_value = m_refValue;
+		m_lastPolledPressed = true;
 	}
+	m_sawOpposite = false;
 }
 
 int32 CInputBindingManager::CPovHatBinding::GetShortestDistanceBetweenAngles(int32 angle1, int32 angle2)

@@ -124,7 +124,7 @@ void CInputProviderXInput::PollDevices()
 				UpdateDisconnectedDevice(deviceIndex);
 			}
 		}
-		Sleep(16);
+		Sleep(2);
 	}
 }
 
@@ -189,7 +189,7 @@ void CInputProviderXInput::UpdateDisconnectedDevice(uint32 deviceIndex)
 		currState.buttonState = 0;
 	}
 
-	currState.idleTime = 100;
+	currState.idleTime = 500;
 	currState.connected = false;
 }
 
