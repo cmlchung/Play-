@@ -86,14 +86,15 @@ namespace
 	constexpr uint8 TUNNEL_VERSION = 1;
 	constexpr uint32 TUNNEL_HEADER_SIZE = 10;      // 4 magic + 1 version + 1 count + 4 senderId
 	constexpr uint32 TUNNEL_ENTRY_HEADER_SIZE = 6; // 4 seq + 2 length
-	constexpr size_t TUNNEL_MAX_HISTORY = 3;       // newest frame + up to 2 previous frames
+	constexpr size_t TUNNEL_MAX_HISTORY = 8;       // newest frame + up to 7 previous frames (covers full 4P burst)
+	constexpr size_t TUNNEL_MAX_RX_FRAMES = 16;    // max frames accepted per incoming PLET bundle
 	constexpr size_t TUNNEL_MAX_BUNDLE_BYTES = 1400;
 	constexpr size_t MAX_RX_QUEUE_SIZE = 256;
 	constexpr size_t MAX_PEER_RX_STATES = 16;
 	constexpr int32 RX_POLL_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 2000;  // ~0.5 ms
 	constexpr int32 TX_REPEAT_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ / 50;  // ~20 ms
 	constexpr int32 TX_KEEPALIVE_INTERVAL_TICKS = PS2::IOP_CLOCK_OVER_FREQ;    // ~1 s
-	constexpr uint8 TX_IDLE_REPEAT_COUNT = 2;
+	constexpr uint8 TX_IDLE_REPEAT_COUNT = 5;      // 100 ms idle repeat window to shield inner TCP from short loss bursts
 }
 
 CEthernetUsbDevice::CEthernetUsbDevice(CIopBios& bios, uint8* ram)
@@ -988,7 +989,7 @@ void CEthernetUsbDevice::PollSocket()
 			                  (static_cast<uint32>(recvBuf[7]) << 8) |
 			                  (static_cast<uint32>(recvBuf[8]) << 16) |
 			                  (static_cast<uint32>(recvBuf[9]) << 24);
-			if(senderId == m_senderId || frameCount == 0 || frameCount > TUNNEL_MAX_HISTORY)
+			if(senderId == m_senderId || frameCount == 0 || frameCount > TUNNEL_MAX_RX_FRAMES)
 			{
 				continue;
 			}
