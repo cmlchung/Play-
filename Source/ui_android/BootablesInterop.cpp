@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cctype>
 #include "../ui_shared/ArcadeUtils.h"
 #include "../ui_shared/BootablesProcesses.h"
 #include "../ui_shared/BootablesDbClient.h"
@@ -162,6 +164,62 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_Bootables
 	}
 
 	auto safPath = ArcadeUtils::FindAndroidArcadeRomFile(subDir, fileName);
+	if(!safPath.empty())
+	{
+		std::string safStr = safPath.string();
+		if((safStr.rfind("content:/", 0) == 0) && (safStr.rfind("content://", 0) != 0))
+		{
+			safStr = "content://" + safStr.substr(9);
+		}
+		return env->NewStringUTF(safStr.c_str());
+	}
+
+	return env->NewStringUTF("");
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_BootablesInterop_findArcadeRomFileByExtension(JNIEnv* env, jclass clazz, jstring subDirString, jstring extString)
+{
+	auto subDir = GetStringFromJstring(env, subDirString);
+	auto ext = GetStringFromJstring(env, extString);
+	std::string lowerExt = ext;
+	std::transform(lowerExt.begin(), lowerExt.end(), lowerExt.begin(),
+	               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	if(!lowerExt.empty() && lowerExt.front() != '.')
+	{
+		lowerExt.insert(lowerExt.begin(), '.');
+	}
+
+	fs::path arcadeRomPath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ARCADEROMS_DIRECTORY);
+	fs::path searchDir = subDir.empty() ? arcadeRomPath : (arcadeRomPath / subDir);
+	std::error_code ec;
+	if(!lowerExt.empty() && fs::exists(searchDir, ec) && fs::is_directory(searchDir, ec))
+	{
+		fs::path bestPath;
+		uintmax_t bestSize = 0;
+		for(const auto& entry : fs::directory_iterator(searchDir, ec))
+		{
+			if(ec) break;
+			if(!entry.is_regular_file(ec)) continue;
+			std::string curExt = entry.path().extension().string();
+			std::transform(curExt.begin(), curExt.end(), curExt.begin(),
+			               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			if(curExt == lowerExt)
+			{
+				uintmax_t curSize = fs::file_size(entry.path(), ec);
+				if(bestPath.empty() || curSize > bestSize)
+				{
+					bestPath = entry.path();
+					bestSize = curSize;
+				}
+			}
+		}
+		if(!bestPath.empty())
+		{
+			return env->NewStringUTF(bestPath.string().c_str());
+		}
+	}
+
+	auto safPath = ArcadeUtils::FindAndroidArcadeRomFileByExtension(subDir, lowerExt);
 	if(!safPath.empty())
 	{
 		std::string safStr = safPath.string();

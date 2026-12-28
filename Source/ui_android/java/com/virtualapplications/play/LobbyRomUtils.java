@@ -1,6 +1,7 @@
 package com.virtualapplications.play;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.net.Uri;
 
@@ -10,8 +11,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -33,6 +36,9 @@ public class LobbyRomUtils
 
 	private static final String DONGLE_FILENAME = "gsd1vera.ic002";
 	private static final String CHD_FILENAME = "gsd1dvd0.chd";
+	private static final String ISO_FILENAME = "gsd1dvd0.iso";
+	private static final byte[] PS2_MC_MAGIC = "Sony PS2 Memory Card Format ".getBytes(StandardCharsets.US_ASCII);
+	private static final long MAX_DONGLE_BYTES = 64L * 1024L * 1024L;
 
 	public static final int[] DAMAGE_LEVELS = new int[]{1, 2, 3, 4};
 	public static final int DEFAULT_DAMAGE_LEVEL = 2;
@@ -74,12 +80,36 @@ public class LobbyRomUtils
 		return (path != null && !path.isEmpty()) ? path : null;
 	}
 
+	public static String findRawDonglePath(String gameId)
+	{
+		String path = BootablesInterop.findArcadeRomFile(gameId, DONGLE_FILENAME);
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFile("", gameId + ".ps2");
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFileByExtension(gameId, ".ps2");
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFileByExtension("", ".ps2");
+		return (path != null && !path.isEmpty()) ? path : null;
+	}
+
 	public static String findChdPath(String gameId)
 	{
 		String path = BootablesInterop.findArcadeRomFile(gameId, CHD_FILENAME);
 		if(path != null && !path.isEmpty()) return path;
 		// Fallback to flat layout (matching NamcoSys246Driver on Android)
 		path = BootablesInterop.findArcadeRomFile("", CHD_FILENAME);
+		return (path != null && !path.isEmpty()) ? path : null;
+	}
+
+	public static String findIsoPath(String gameId)
+	{
+		String path = BootablesInterop.findArcadeRomFile(gameId, ISO_FILENAME);
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFileByExtension(gameId, ".iso");
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFile("", ISO_FILENAME);
+		if(path != null && !path.isEmpty()) return path;
+		path = BootablesInterop.findArcadeRomFileByExtension("", ".iso");
 		return (path != null && !path.isEmpty()) ? path : null;
 	}
 
@@ -91,13 +121,13 @@ public class LobbyRomUtils
 			missing.add(gameId);
 			return missing;
 		}
-		if(findDongleZipPath(gameId) == null)
+		if(findDongleZipPath(gameId) == null && findRawDonglePath(gameId) == null)
 		{
-			missing.add(gameId + ".zip");
+			missing.add(gameId + ".zip (or " + gameId + "/*.ps2)");
 		}
-		if(findChdPath(gameId) == null)
+		if(findChdPath(gameId) == null && findIsoPath(gameId) == null)
 		{
-			missing.add(gameId + "/" + CHD_FILENAME);
+			missing.add(gameId + "/" + CHD_FILENAME + " (or " + gameId + "/*.iso)");
 		}
 		return missing;
 	}
@@ -234,6 +264,120 @@ public class LobbyRomUtils
 		throw new IOException("Missing " + DONGLE_FILENAME + " inside ROM archive");
 	}
 
+	private static void readChannelFully(FileChannel ch, long pos, byte[] dst, int len) throws IOException
+	{
+		ch.position(pos);
+		ByteBuffer bb = ByteBuffer.wrap(dst, 0, len);
+		while(bb.hasRemaining())
+		{
+			int n = ch.read(bb);
+			if(n < 0) break;
+		}
+	}
+
+	private static byte[] readIsoDigestFromChannel(FileChannel ch, String isoPath) throws Exception
+	{
+		long fileSize = ch.size();
+		if(fileSize < 17L * 2048L)
+		{
+			throw new IOException("ISO file is too small: " + isoPath);
+		}
+		MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+		sha256.update(("iso:" + fileSize + ":").getBytes(StandardCharsets.US_ASCII));
+
+		byte[] pvd = new byte[4096];
+		int pvdLen = (int)Math.min(4096L, fileSize - 16L * 2048L);
+		readChannelFully(ch, 16L * 2048L, pvd, pvdLen);
+		if(pvdLen < 6 || pvd[0] != 1 || pvd[1] != 'C' || pvd[2] != 'D' || pvd[3] != '0' || pvd[4] != '0' || pvd[5] != '1')
+		{
+			throw new IOException("Invalid ISO9660 header: " + isoPath);
+		}
+		sha256.update(pvd, 0, pvdLen);
+
+		byte[] buf = new byte[65536];
+		if(fileSize <= 65536L)
+		{
+			int n = (int)fileSize;
+			readChannelFully(ch, 0L, buf, n);
+			sha256.update(buf, 0, n);
+		}
+		else
+		{
+			for(int i = 0; i < 16; i++)
+			{
+				long off = ((fileSize - 65536L) * i) / 15L;
+				readChannelFully(ch, off, buf, 65536);
+				sha256.update(buf, 0, 65536);
+			}
+		}
+		return sha256.digest();
+	}
+
+	private static byte[] readIsoDigest(Context ctx, String isoPath) throws Exception
+	{
+		if(isoPath.startsWith("content:/"))
+		{
+			String normalizedUri = isoPath.startsWith("content://")
+					? isoPath
+					: ("content://" + isoPath.substring("content:/".length()));
+			try(AssetFileDescriptor afd = ctx.getContentResolver().openAssetFileDescriptor(Uri.parse(normalizedUri), "r"))
+			{
+				if(afd == null)
+				{
+					throw new IOException("Unable to open ISO URI: " + normalizedUri);
+				}
+				try(FileInputStream fis = new FileInputStream(afd.getFileDescriptor()))
+				{
+					return readIsoDigestFromChannel(fis.getChannel(), normalizedUri);
+				}
+			}
+		}
+		try(RandomAccessFile raf = new RandomAccessFile(isoPath, "r"))
+		{
+			return readIsoDigestFromChannel(raf.getChannel(), isoPath);
+		}
+	}
+
+	private static byte[] readRawDongleDigest(Context ctx, String donglePath) throws Exception
+	{
+		try(InputStream is = openRomStream(ctx, donglePath))
+		{
+			MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+			byte[] buf = new byte[65536];
+			int firstRead = 0;
+			while(firstRead < PS2_MC_MAGIC.length)
+			{
+				int n = is.read(buf, firstRead, buf.length - firstRead);
+				if(n < 0) break;
+				firstRead += n;
+			}
+			if(firstRead < PS2_MC_MAGIC.length)
+			{
+				throw new IOException("PS2 dongle file is too small: " + donglePath);
+			}
+			for(int i = 0; i < PS2_MC_MAGIC.length; i++)
+			{
+				if(buf[i] != PS2_MC_MAGIC[i])
+				{
+					throw new IOException("Invalid PS2 dongle header: " + donglePath);
+				}
+			}
+			sha256.update(buf, 0, firstRead);
+			long total = firstRead;
+			int n;
+			while((n = is.read(buf)) > 0)
+			{
+				total += n;
+				if(total > MAX_DONGLE_BYTES)
+				{
+					throw new IOException("PS2 dongle file exceeds max size: " + donglePath);
+				}
+				sha256.update(buf, 0, n);
+			}
+			return sha256.digest();
+		}
+	}
+
 	public static String computeRomHash(Context ctx, String gameId) throws Exception
 	{
 		if(!isSupportedGame(gameId))
@@ -241,18 +385,20 @@ public class LobbyRomUtils
 			throw new IllegalArgumentException("Unsupported game: " + gameId);
 		}
 		String zipPath = findDongleZipPath(gameId);
+		String rawDonglePath = (zipPath == null) ? findRawDonglePath(gameId) : null;
 		String chdPath = findChdPath(gameId);
-		if(zipPath == null || chdPath == null)
+		String isoPath = (chdPath == null) ? findIsoPath(gameId) : null;
+		if((zipPath == null && rawDonglePath == null) || (chdPath == null && isoPath == null))
 		{
 			throw new IOException("Missing ROM files for " + gameId);
 		}
 
-		byte[] chdDigest = readChdDigest(ctx, chdPath);
-		byte[] dongleDigest = readDongleDigest(ctx, zipPath);
+		byte[] discDigest = (chdPath != null) ? readChdDigest(ctx, chdPath) : readIsoDigest(ctx, isoPath);
+		byte[] dongleDigest = (zipPath != null) ? readDongleDigest(ctx, zipPath) : readRawDongleDigest(ctx, rawDonglePath);
 
 		MessageDigest h = MessageDigest.getInstance("SHA-256");
-		h.update("chd:".getBytes(StandardCharsets.US_ASCII));
-		h.update(chdDigest);
+		h.update((chdPath != null ? "chd:" : "iso:").getBytes(StandardCharsets.US_ASCII));
+		h.update(discDigest);
 		h.update("|dongle:".getBytes(StandardCharsets.US_ASCII));
 		h.update(dongleDigest);
 

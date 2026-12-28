@@ -25,6 +25,7 @@ public class BootablesInterop
 	public static native void registerArcadeRomFile(String relativePath, String fileUri);
 	public static native void registerArcadeMachines();
 	public static native String findArcadeRomFile(String subDir, String fileName);
+	public static native String findArcadeRomFileByExtension(String subDir, String extension);
 	public static native boolean DoesBootableExist(String bootablePath);
 	public static native void UnregisterBootable(String bootablePath);
 	public static native void fetchGameTitles();
