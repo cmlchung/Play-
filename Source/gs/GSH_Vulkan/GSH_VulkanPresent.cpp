@@ -417,10 +417,29 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		                                   : static_cast<uint32>(CGSHandler::POSTPROCESS_BILINEAR);
 		const bool useLinearFilter = (postProcessMode != CGSHandler::POSTPROCESS_NONE);
 
+		const uint32 vpW = static_cast<uint32>(std::max(1, m_presentationViewport.width));
+		const uint32 vpH = static_cast<uint32>(std::max(1, m_presentationViewport.height));
+		uint32 ssaaMode = 0;
+		if(useLinearFilter && ((m_resolveWidth > vpW) || (m_resolveHeight > vpH)))
+		{
+			const float scaleX = static_cast<float>(m_resolveWidth) / static_cast<float>(vpW);
+			const float scaleY = static_cast<float>(m_resolveHeight) / static_cast<float>(vpH);
+			const float maxScale = std::max(scaleX, scaleY);
+			if(maxScale > 2.25f)
+			{
+				ssaaMode = 2; // 9-tap 3x3 tent-weighted SSAA downscale
+			}
+			else if(maxScale > 1.05f)
+			{
+				ssaaMode = 1; // 4-tap RGSS rotated-grid SSAA downscale
+			}
+		}
+
 		auto ppCaps = make_convertible<POSTPROCESS_CAPS>(0);
 		ppCaps.postProcessMode = postProcessMode;
 		ppCaps.useLinearFilter = useLinearFilter ? 1 : 0;
 		ppCaps.visualEnhancement = visualEnhancement ? 1 : 0;
+		ppCaps.ssaaMode = ssaaMode;
 
 		auto ppPipeline = m_postProcessPipelineCache.TryGetPipeline(ppCaps);
 		if(!ppPipeline)
@@ -431,8 +450,8 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		POSTPROCESS_PARAMS ppParams = {};
 		ppParams.srcWidth = m_resolveWidth;
 		ppParams.srcHeight = m_resolveHeight;
-		ppParams.vpWidth = static_cast<uint32>(std::max(1, m_presentationViewport.width));
-		ppParams.vpHeight = static_cast<uint32>(std::max(1, m_presentationViewport.height));
+		ppParams.vpWidth = vpW;
+		ppParams.vpHeight = vpH;
 
 		VkDescriptorSet ppDescSet = useLinearFilter ? m_postProcessDescSetLinear : m_postProcessDescSetNearest;
 
@@ -1609,24 +1628,81 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 			return minF(maxF(x, lo), hi);
 		};
 
+		auto zero = NewFloat(b, 0.0f);
+		auto one = NewFloat(b, 1.0f);
+
+		// Adaptive SSAA downsampling when internal resolution exceeds viewport resolution:
+		//   ssaaMode 0: 1-tap (upscaling or 1:1)
+		//   ssaaMode 1: 4-tap Rotated-Grid SSAA (1.05x..2.25x downscale)
+		//   ssaaMode 2: 9-tap 3x3 tent-weighted SSAA (>2.25x downscale, e.g. 4x->720p, 8x->1080p)
+		auto sampleRgss = [&](CFloatValue su, CFloatValue sv) -> CFloat4Rvalue {
+			auto scaleX = srcSizeF->x() / vpSizeF->x();
+			auto scaleY = srcSizeF->y() / vpSizeF->y();
+			auto rX = maxF(scaleX - one, zero) * NewFloat(b, 0.5f) / srcSizeF->x();
+			auto rY = maxF(scaleY - one, zero) * NewFloat(b, 0.5f) / srcSizeF->y();
+			auto rXMinor = rX * NewFloat(b, 0.35f);
+			auto rYMinor = rY * NewFloat(b, 0.35f);
+			auto t0 = Sample(resolvedTex, NewFloat2(su - rX, sv - rYMinor));
+			auto t1 = Sample(resolvedTex, NewFloat2(su + rXMinor, sv - rY));
+			auto t2 = Sample(resolvedTex, NewFloat2(su - rXMinor, sv + rY));
+			auto t3 = Sample(resolvedTex, NewFloat2(su + rX, sv + rYMinor));
+			return (t0 + t1 + t2 + t3) * NewFloat4(b, 0.25f, 0.25f, 0.25f, 0.25f);
+		};
+
+		auto sampleSsaa = [&](CFloatValue su, CFloatValue sv) -> CFloat4Rvalue {
+			if(caps.ssaaMode == 2)
+			{
+				auto scaleX = srcSizeF->x() / vpSizeF->x();
+				auto scaleY = srcSizeF->y() / vpSizeF->y();
+				auto rX = maxF(scaleX - one, zero) * NewFloat(b, 0.40f) / srcSizeF->x();
+				auto rY = maxF(scaleY - one, zero) * NewFloat(b, 0.40f) / srcSizeF->y();
+				auto c = Sample(resolvedTex, NewFloat2(su, sv));
+				auto n = Sample(resolvedTex, NewFloat2(su, sv - rY));
+				auto s = Sample(resolvedTex, NewFloat2(su, sv + rY));
+				auto w = Sample(resolvedTex, NewFloat2(su - rX, sv));
+				auto e = Sample(resolvedTex, NewFloat2(su + rX, sv));
+				auto nw = Sample(resolvedTex, NewFloat2(su - rX, sv - rY));
+				auto ne = Sample(resolvedTex, NewFloat2(su + rX, sv - rY));
+				auto sw = Sample(resolvedTex, NewFloat2(su - rX, sv + rY));
+				auto se = Sample(resolvedTex, NewFloat2(su + rX, sv + rY));
+				auto wCenter = NewFloat4(b, 0.20f, 0.20f, 0.20f, 0.20f);
+				auto wCard = NewFloat4(b, 0.125f, 0.125f, 0.125f, 0.125f);
+				auto wCorner = NewFloat4(b, 0.075f, 0.075f, 0.075f, 0.075f);
+				return (c * wCenter) + ((n + s + w + e) * wCard) + ((nw + ne + sw + se) * wCorner);
+			}
+			else if(caps.ssaaMode == 1)
+			{
+				return sampleRgss(su, sv);
+			}
+			return Sample(resolvedTex, NewFloat2(su, sv));
+		};
+
+		// Neighbor tap for CAS/FXAA: full RGSS when downsampling so edges are evaluated on resolved pixels
+		auto sampleNeighbor = [&](CFloatValue su, CFloatValue sv) -> CFloat4Rvalue {
+			if(caps.ssaaMode >= 1)
+			{
+				return sampleRgss(su, sv);
+			}
+			return Sample(resolvedTex, NewFloat2(su, sv));
+		};
+
+		auto stepX = one / minF(srcSizeF->x(), vpSizeF->x());
+		auto stepY = one / minF(srcSizeF->y(), vpSizeF->y());
+
 		auto baseColor = CFloat4Lvalue(b.CreateVariableFloat("baseColor"));
 		const bool runGentleCas = (caps.visualEnhancement != 0) && (caps.postProcessMode == CGSHandler::POSTPROCESS_BILINEAR);
 
 		if(runGentleCas)
 		{
 			// Gentle AMD FidelityFX CAS (0.30 strength) stacked with Modern Arcade when base mode is Bilinear
-			auto zero = NewFloat(b, 0.0f);
-			auto one = NewFloat(b, 1.0f);
-			auto invX = one / srcSizeF->x();
-			auto invY = one / srcSizeF->y();
 			auto u = inputTexCoord->x();
 			auto v = inputTexCoord->y();
 
-			auto c = Sample(resolvedTex, NewFloat2(u, v));
-			auto n = Sample(resolvedTex, NewFloat2(u, v - invY));
-			auto s = Sample(resolvedTex, NewFloat2(u, v + invY));
-			auto w = Sample(resolvedTex, NewFloat2(u - invX, v));
-			auto e = Sample(resolvedTex, NewFloat2(u + invX, v));
+			auto c = sampleSsaa(u, v);
+			auto n = sampleNeighbor(u, v - stepY);
+			auto s = sampleNeighbor(u, v + stepY);
+			auto w = sampleNeighbor(u - stepX, v);
+			auto e = sampleNeighbor(u + stepX, v);
 
 			auto casChannel = [&](CFloatValue cc, CFloatValue cn, CFloatValue cs, CFloatValue cw, CFloatValue ce) -> CFloatRvalue {
 				auto mn = minF(cc, minF(minF(cn, cs), minF(cw, ce)));
@@ -1654,44 +1730,45 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 			case CGSHandler::POSTPROCESS_NONE:
 			case CGSHandler::POSTPROCESS_BILINEAR:
 			{
-				baseColor = Sample(resolvedTex, inputTexCoord->xy());
+				baseColor = sampleSsaa(inputTexCoord->x(), inputTexCoord->y());
 			}
 			break;
 
 			case CGSHandler::POSTPROCESS_SHARP_BILINEAR:
 			{
-				auto zero = NewFloat(b, 0.0f);
-				auto one = NewFloat(b, 1.0f);
-				auto half = NewFloat(b, 0.5f);
-				auto scaleX = maxF(vpSizeF->x() / srcSizeF->x(), one);
-				auto scaleY = maxF(vpSizeF->y() / srcSizeF->y(), one);
-				auto px = clampF((inputTexCoord->x() * srcSizeF->x()) - half, zero, srcSizeF->x() - one);
-				auto py = clampF((inputTexCoord->y() * srcSizeF->y()) - half, zero, srcSizeF->y() - one);
-				auto x0 = ToFloat(ToInt(px));
-				auto y0 = ToFloat(ToInt(py));
-				auto fx = clampF((((px - x0) - half) * scaleX) + half, zero, one);
-				auto fy = clampF((((py - y0) - half) * scaleY) + half, zero, one);
-				auto uSharp = (x0 + half + fx) / srcSizeF->x();
-				auto vSharp = (y0 + half + fy) / srcSizeF->y();
-				baseColor = Sample(resolvedTex, NewFloat2(uSharp, vSharp));
+				if(caps.ssaaMode > 0)
+				{
+					baseColor = sampleSsaa(inputTexCoord->x(), inputTexCoord->y());
+				}
+				else
+				{
+					auto half = NewFloat(b, 0.5f);
+					auto scaleX = maxF(vpSizeF->x() / srcSizeF->x(), one);
+					auto scaleY = maxF(vpSizeF->y() / srcSizeF->y(), one);
+					auto px = clampF((inputTexCoord->x() * srcSizeF->x()) - half, zero, srcSizeF->x() - one);
+					auto py = clampF((inputTexCoord->y() * srcSizeF->y()) - half, zero, srcSizeF->y() - one);
+					auto x0 = ToFloat(ToInt(px));
+					auto y0 = ToFloat(ToInt(py));
+					auto fx = clampF((((px - x0) - half) * scaleX) + half, zero, one);
+					auto fy = clampF((((py - y0) - half) * scaleY) + half, zero, one);
+					auto uSharp = (x0 + half + fx) / srcSizeF->x();
+					auto vSharp = (y0 + half + fy) / srcSizeF->y();
+					baseColor = Sample(resolvedTex, NewFloat2(uSharp, vSharp));
+				}
 			}
 			break;
 
 			case CGSHandler::POSTPROCESS_CAS:
 			{
-				// AMD FidelityFX Contrast Adaptive Sharpening (5 hardware-filtered taps)
-				auto zero = NewFloat(b, 0.0f);
-				auto one = NewFloat(b, 1.0f);
-				auto invX = one / srcSizeF->x();
-				auto invY = one / srcSizeF->y();
+				// AMD FidelityFX Contrast Adaptive Sharpening (output-pitch with SSAA when downsampling)
 				auto u = inputTexCoord->x();
 				auto v = inputTexCoord->y();
 
-				auto c = Sample(resolvedTex, NewFloat2(u, v));
-				auto n = Sample(resolvedTex, NewFloat2(u, v - invY));
-				auto s = Sample(resolvedTex, NewFloat2(u, v + invY));
-				auto w = Sample(resolvedTex, NewFloat2(u - invX, v));
-				auto e = Sample(resolvedTex, NewFloat2(u + invX, v));
+				auto c = sampleSsaa(u, v);
+				auto n = sampleNeighbor(u, v - stepY);
+				auto s = sampleNeighbor(u, v + stepY);
+				auto w = sampleNeighbor(u - stepX, v);
+				auto e = sampleNeighbor(u + stepX, v);
 
 				auto casChannel = [&](CFloatValue cc, CFloatValue cn, CFloatValue cs, CFloatValue cw, CFloatValue ce) -> CFloatRvalue {
 					auto mn = minF(cc, minF(minF(cn, cs), minF(cw, ce)));
@@ -1715,18 +1792,15 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 
 			case CGSHandler::POSTPROCESS_FXAA:
 			{
-				// Fast luminance-based edge-directed FXAA (9 hardware-filtered taps)
-				auto one = NewFloat(b, 1.0f);
-				auto invX = one / srcSizeF->x();
-				auto invY = one / srcSizeF->y();
+				// Fast luminance-based edge-directed FXAA (output-pitch with SSAA when downsampling)
 				auto u = inputTexCoord->x();
 				auto v = inputTexCoord->y();
 
-				auto rgbM = Sample(resolvedTex, NewFloat2(u, v));
-				auto rgbNW = Sample(resolvedTex, NewFloat2(u - invX, v - invY));
-				auto rgbNE = Sample(resolvedTex, NewFloat2(u + invX, v - invY));
-				auto rgbSW = Sample(resolvedTex, NewFloat2(u - invX, v + invY));
-				auto rgbSE = Sample(resolvedTex, NewFloat2(u + invX, v + invY));
+				auto rgbM = sampleSsaa(u, v);
+				auto rgbNW = sampleNeighbor(u - stepX, v - stepY);
+				auto rgbNE = sampleNeighbor(u + stepX, v - stepY);
+				auto rgbSW = sampleNeighbor(u - stepX, v + stepY);
+				auto rgbSE = sampleNeighbor(u + stepX, v + stepY);
 
 				auto calcLuma = [&](CFloat4Value col) -> CFloatRvalue {
 					return (col->x() * NewFloat(b, 0.299f)) + (col->y() * NewFloat(b, 0.587f)) + (col->z() * NewFloat(b, 0.114f));
@@ -1747,15 +1821,15 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 				auto dirReduce = maxF((lumaNW + lumaNE + lumaSW + lumaSE) * NewFloat(b, 0.03125f), NewFloat(b, 0.0078125f));
 				auto rcpDirMin = one / (minF(Abs(dirX0), Abs(dirY0)) + dirReduce);
 
-				auto dirX = clampF(dirX0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invX;
-				auto dirY = clampF(dirY0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invY;
+				auto dirX = clampF(dirX0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * stepX;
+				auto dirY = clampF(dirY0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * stepY;
 
-				auto t1 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.1666667f)), v + (dirY * NewFloat(b, -0.1666667f))));
-				auto t2 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.1666667f)), v + (dirY * NewFloat(b, 0.1666667f))));
+				auto t1 = sampleNeighbor(u + (dirX * NewFloat(b, -0.1666667f)), v + (dirY * NewFloat(b, -0.1666667f)));
+				auto t2 = sampleNeighbor(u + (dirX * NewFloat(b, 0.1666667f)), v + (dirY * NewFloat(b, 0.1666667f)));
 				auto rgbA = (t1 + t2) * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f);
 
-				auto t3 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.5f)), v + (dirY * NewFloat(b, -0.5f))));
-				auto t4 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.5f)), v + (dirY * NewFloat(b, 0.5f))));
+				auto t3 = sampleNeighbor(u + (dirX * NewFloat(b, -0.5f)), v + (dirY * NewFloat(b, -0.5f)));
+				auto t4 = sampleNeighbor(u + (dirX * NewFloat(b, 0.5f)), v + (dirY * NewFloat(b, 0.5f)));
 				auto rgbB = (rgbA * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f)) + ((t3 + t4) * NewFloat4(b, 0.25f, 0.25f, 0.25f, 0.25f));
 
 				auto lumaB = calcLuma(rgbB);

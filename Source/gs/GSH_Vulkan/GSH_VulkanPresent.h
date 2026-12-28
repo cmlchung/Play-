@@ -46,6 +46,7 @@ namespace GSH_Vulkan
 			uint32 postProcessMode : 3;
 			uint32 useLinearFilter : 1;
 			uint32 visualEnhancement : 1;
+			uint32 ssaaMode : 2;
 		};
 
 		enum BLOOM_PIPELINE_MODE
