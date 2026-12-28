@@ -1,0 +1,267 @@
+#pragma once
+
+#include <array>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+#include "Convertible.h"
+#include "GSH_VulkanContext.h"
+#include "GSH_VulkanFrameCommandBuffer.h"
+#include "GSH_VulkanPipelineCache.h"
+#include "vulkan/Buffer.h"
+#include "vulkan/ShaderModule.h"
+#include "../GSHandler.h"
+#include "../GsPixelFormats.h"
+
+namespace GSH_Vulkan
+{
+	class CTextureCache : public IFrameCommandBufferWriter
+	{
+	public:
+		static constexpr uint32 NUM_VRAM_PAGES = CGSHandler::RAMSIZE / CGsPixelFormats::PAGESIZE;
+		static constexpr uint32 MAX_CACHE_ENTRIES = 256;
+		static constexpr uint32 MAX_TEX_DIM = 1024;
+		static constexpr uint32 DRAW_DESC_BINDING_HW_TEXTURE = 7;
+
+		struct VRAM_PAGE_STATE
+		{
+			std::array<uint32, NUM_VRAM_PAGES> pageGenLow24;
+			std::array<uint32, NUM_VRAM_PAGES> pageGenHigh8;
+			std::array<uint64, NUM_VRAM_PAGES> pageHashLow24;
+			std::array<uint64, NUM_VRAM_PAGES> pageHashHigh8;
+			std::array<uint64, NUM_VRAM_PAGES / 64> pageIsRTLow24;
+			std::array<uint64, NUM_VRAM_PAGES / 64> pageIsRTHigh8;
+			uint64 hostTransferGen = 0;
+			uint64 vramWriteGen = 0;
+			uint64 reloadEpoch = 1;
+
+			VRAM_PAGE_STATE()
+			{
+				Reset();
+			}
+
+			void Reset()
+			{
+				pageGenLow24.fill(1);
+				pageGenHigh8.fill(1);
+				pageHashLow24.fill(0);
+				pageHashHigh8.fill(0);
+				pageIsRTLow24.fill(0);
+				pageIsRTHigh8.fill(0);
+				hostTransferGen++;
+				vramWriteGen++;
+				reloadEpoch++;
+			}
+		};
+
+		struct TEXTURE_REQUEST
+		{
+			uint32 texBufAddr = 0;
+			uint32 texBufWidth = 0;
+			uint32 texWidth = 0;
+			uint32 texHeight = 0;
+			uint32 texPsm = 0;
+			uint32 clutPsm = 0;
+			uint32 texCsa = 0;
+			uint32 texA0 = 0;
+			uint32 texA1 = 0;
+			bool texHasAlpha = false;
+			bool texBlackIsTransparent = false;
+			bool isIndexed = false;
+			uint64 clutKey = 0;
+			uint32 clutBufPtr = 0;
+			uint32 clutBufferOffset = 0;
+			bool linearFilter = false;
+			bool clampU = false;
+			bool clampV = false;
+			uint32 fbFormat = 0;
+			uint32 depthFormat = 0;
+		};
+
+		CTextureCache(const ContextPtr&, const FrameCommandBufferPtr&, VRAM_PAGE_STATE*);
+		virtual ~CTextureCache();
+
+		void NotifyHostTransfer(uint32 addr, uint32 size, uint32 dstPsm, uint32 dstBufWidth,
+		                        uint32 dsax, uint32 dsay, uint32 rrw, uint32 rrh,
+		                        const uint8* xferData, size_t xferSize);
+		void NotifyLocalTransfer(uint32 dstAddr, uint32 dstSize, uint32 dstPsm);
+		void NotifyFramebufferWrite(uint32 addr, uint32 size, bool writesLow24, bool writesHigh8);
+		void NotifyMemoryReload();
+		void ResetCache();
+
+		VkDescriptorSet GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass);
+
+		void OnBeginFrame() override;
+		void PreFlushFrameCommandBuffer() override;
+		void PostFlushFrameCommandBuffer() override;
+
+		static bool RequiresAlphaExpansion(uint32 textureFormat, uint32 clutFormat);
+
+	private:
+		typedef uint32 DecodeCapsInt;
+
+		struct DECODE_CAPS : public convertible<DecodeCapsInt>
+		{
+			uint32 textureFormat : 6;
+			uint32 clutFormat : 6;
+			uint32 textureHasAlpha : 1;
+			uint32 textureBlackIsTransparent : 1;
+		};
+		static_assert(sizeof(DECODE_CAPS) == sizeof(DecodeCapsInt));
+
+		struct DECODE_PUSHCONSTANTS
+		{
+			uint32 texBufAddr;
+			uint32 texBufWidth;
+			uint32 texWidth;
+			uint32 texHeight;
+			uint32 texCsa;
+			uint32 texA0;
+			uint32 texA1;
+			uint32 reserved;
+		};
+		static_assert(sizeof(DECODE_PUSHCONSTANTS) == 32);
+
+		struct TEXTURE_KEY
+		{
+			uint64 texContentHash = 0;
+			uint64 clutContentHash = 0;
+			uint32 texBufWidth = 0;
+			uint16 texWidth = 0;
+			uint16 texHeight = 0;
+			uint8 texPsm = 0;
+			uint8 clutPsm = 0;
+			uint8 texCsa = 0;
+			uint8 expandFlags = 0;
+			uint8 texA0 = 0;
+			uint8 texA1 = 0;
+			uint16 pad = 0;
+			uint64 clutKey = 0;
+
+			bool operator==(const TEXTURE_KEY& rhs) const
+			{
+				return (texContentHash == rhs.texContentHash) &&
+				       (clutContentHash == rhs.clutContentHash) &&
+				       (texBufWidth == rhs.texBufWidth) &&
+				       (texWidth == rhs.texWidth) &&
+				       (texHeight == rhs.texHeight) &&
+				       (texPsm == rhs.texPsm) &&
+				       (clutPsm == rhs.clutPsm) &&
+				       (texCsa == rhs.texCsa) &&
+				       (expandFlags == rhs.expandFlags) &&
+				       (texA0 == rhs.texA0) &&
+				       (texA1 == rhs.texA1) &&
+				       (clutKey == rhs.clutKey);
+			}
+		};
+
+		struct TEXTURE_KEY_HASH
+		{
+			size_t operator()(const TEXTURE_KEY& k) const
+			{
+				uint64 h = 14695981039346656037ULL;
+				auto mix = [&](uint64 v) {
+					h ^= v;
+					h *= 1099511628211ULL;
+				};
+				mix(k.texContentHash);
+				mix(k.clutContentHash);
+				mix((static_cast<uint64>(k.texBufWidth) << 32) |
+				    (static_cast<uint64>(k.texWidth) << 16) | k.texHeight);
+				mix((static_cast<uint64>(k.texPsm) << 40) | (static_cast<uint64>(k.clutPsm) << 32) |
+				    (static_cast<uint64>(k.texCsa) << 24) | (static_cast<uint64>(k.expandFlags) << 16) |
+				    (static_cast<uint64>(k.texA0) << 8) | k.texA1);
+				mix(k.clutKey);
+				return static_cast<size_t>(h);
+			}
+		};
+
+		struct DRAW_DESC_KEY
+		{
+			uint8 fbFormat = 0;
+			uint8 depthFormat = 0;
+			uint8 samplerIdx = 0;
+
+			uint32 ToInt() const
+			{
+				return static_cast<uint32>(fbFormat) |
+				       (static_cast<uint32>(depthFormat) << 8) |
+				       (static_cast<uint32>(samplerIdx) << 16);
+			}
+		};
+
+		struct GPU_IMAGE
+		{
+			VkImage image = VK_NULL_HANDLE;
+			VkDeviceMemory memory = VK_NULL_HANDLE;
+			VkImageView imageView = VK_NULL_HANDLE;
+			uint32 width = 0;
+			uint32 height = 0;
+			uint32 mipLevels = 1;
+		};
+
+		struct RETIRED_RESOURCES
+		{
+			std::vector<GPU_IMAGE> images;
+			std::vector<VkDescriptorSet> descSets;
+		};
+
+		struct CACHE_ENTRY
+		{
+			GPU_IMAGE gpuImage;
+			uint64 lastUsedSerial = 0;
+			std::unordered_map<uint32, VkDescriptorSet> drawDescSets;
+		};
+
+		struct STREAM_ADDR_TRACKER
+		{
+			uint64 lastMissSerial = 0;
+			uint32 recentUniqueMisses = 0;
+			uint64 cooldownUntilSerial = 0;
+		};
+
+		void CreateSamplers();
+		void CreateDrawDescriptorResources();
+		void CreateDecodeStagingBuffer();
+
+		PIPELINE CreateDecodePipeline(const DECODE_CAPS&);
+		Framework::Vulkan::CShaderModule CreateDecodeComputeShader(const DECODE_CAPS&);
+		VkDescriptorSet PrepareDecodeDescriptorSet(VkDescriptorSetLayout, uint32 texPsm);
+
+		GPU_IMAGE CreateTextureImage(uint32 width, uint32 height);
+		void DestroyGpuImage(GPU_IMAGE&);
+		void RetireEntryResources(CACHE_ENTRY&, uint32 currentFrame);
+		void CollectRetiredForFrame(uint32 frameIdx);
+		void EvictOldestEntry(uint32 currentFrame);
+
+		VkDescriptorSet AcquireDrawDescriptorSet(CACHE_ENTRY&, uint32 fbFormat, uint32 depthFormat, uint32 samplerIdx);
+		void RecordDecodeAndMipmap(const TEXTURE_REQUEST&, const GPU_IMAGE&);
+
+		bool IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const;
+		void SetRenderTargetPage(uint32 page, bool affectLow24, bool affectHigh8, bool isRT);
+		bool AnyPageIsRenderTarget(uint32 firstPage, uint32 pageCount, bool checkLow24, bool checkHigh8) const;
+		uint64 ComputeContentHash(uint32 firstPage, uint32 pageCount, bool useLow24, bool useHigh8) const;
+
+		ContextPtr m_context;
+		FrameCommandBufferPtr m_frameCommandBuffer;
+		VRAM_PAGE_STATE* m_pageState = nullptr;
+
+		CPipelineCache<DecodeCapsInt> m_decodePipelines;
+		std::unordered_map<uint32, VkDescriptorSet> m_decodeDescSetCache;
+		Framework::Vulkan::CBuffer m_decodeStagingBuffer;
+
+		VkDescriptorSetLayout m_drawDescSetLayout = VK_NULL_HANDLE;
+		VkDescriptorPool m_drawDescPool = VK_NULL_HANDLE;
+		std::vector<VkDescriptorSet> m_freeDrawDescSets;
+
+		VkSampler m_samplers[2][2][2] = {};
+
+		std::unordered_map<TEXTURE_KEY, CACHE_ENTRY, TEXTURE_KEY_HASH> m_entries;
+		std::unordered_map<uint64, STREAM_ADDR_TRACKER> m_streamTrackers;
+		RETIRED_RESOURCES m_retired[CFrameCommandBuffer::MAX_FRAMES];
+		uint64 m_frameSerial = 1;
+	};
+
+	typedef std::shared_ptr<CTextureCache> TextureCachePtr;
+}

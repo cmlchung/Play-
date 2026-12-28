@@ -7,6 +7,7 @@
 #include "zip/ZipArchiveReader.h"
 
 class CDMAC;
+struct CPlayExtensionAccess;
 
 namespace Dmac
 {
@@ -14,6 +15,7 @@ namespace Dmac
 
 	class CChannel
 	{
+		friend struct ::CPlayExtensionAccess;
 	public:
 		enum DMATAG_SRC_TYPE
 		{

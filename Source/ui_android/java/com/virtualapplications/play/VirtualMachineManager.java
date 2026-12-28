@@ -44,6 +44,10 @@ public class VirtualMachineManager
 				{
 					NativeInterop.loadElf(_bootablePath);
 				}
+				else if(BootablesInterop.IsBootableArcadeDefPath(_bootablePath))
+				{
+					NativeInterop.bootArcadeMachine(_bootablePath);
+				}
 				else
 				{
 					NativeInterop.bootDiskImage(_bootablePath);

@@ -38,6 +38,7 @@ if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git/")
 		OUTPUT_STRIP_TRAILING_WHITESPACE
 	)
 	if(GIT_DESCRIBE_RESULT EQUAL 0)
+		string(REGEX REPLACE "^v" "" GIT_TAG "${GIT_TAG}")
 		message("Building for ${GIT_TAG}.")
 		set(PROJECT_Version ${GIT_TAG})
 	else()

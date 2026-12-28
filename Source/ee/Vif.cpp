@@ -86,6 +86,10 @@ void CVif::Reset()
 	m_pendingMicroProgram = -1;
 	m_incomingFifoDelay = 0;
 	m_interruptDelayTicks = 0;
+	m_hasPendingInterrupt.store(false, std::memory_order_relaxed);
+	m_fdrActive.store(false, std::memory_order_relaxed);
+	m_visActive.store(false, std::memory_order_relaxed);
+	m_markSet.store(false, std::memory_order_relaxed);
 }
 
 uint32 CVif::GetRegister(uint32 address)
@@ -201,6 +205,7 @@ void CVif::SetRegister(uint32 address, uint32 value)
 		{
 		case VIF1_STAT:
 			m_STAT.nFDR = ((value & STAT_FDR) != 0) ? 1 : 0;
+			m_fdrActive.store(m_STAT.nFDR != 0, std::memory_order_release);
 			if(m_STAT.nFDR)
 			{
 				m_incomingFifoDelay = 0x1F;
@@ -214,6 +219,9 @@ void CVif::SetRegister(uint32 address, uint32 value)
 				m_CODE <<= 0;
 				m_STAT <<= 0;
 				m_NUM = 0;
+				m_fdrActive.store(false, std::memory_order_release);
+				m_visActive.store(false, std::memory_order_release);
+				m_markSet.store(false, std::memory_order_release);
 			}
 			if(value & FBRST_FBK || value & FBRST_STP)
 			{
@@ -229,6 +237,7 @@ void CVif::SetRegister(uint32 address, uint32 value)
 				m_STAT.nINT = 0;
 				m_STAT.nER0 = 0;
 				m_STAT.nER1 = 0;
+				m_visActive.store(false, std::memory_order_release);
 			}
 			break;
 		case VIF0_ERR:
@@ -239,6 +248,7 @@ void CVif::SetRegister(uint32 address, uint32 value)
 		case VIF1_MARK:
 			m_MARK = value;
 			m_STAT.nMRK = 0;
+			m_markSet.store(false, std::memory_order_release);
 			break;
 		default:
 			CLog::GetInstance().Warn(LOG_NAME, "Writing unknown register 0x%08X, 0x%08X.\r\n", address, value);
@@ -260,6 +270,10 @@ void CVif::CountTicks(uint32 ticks)
 			assert(m_STAT.nINT);
 			m_intc.AssertLine(CINTC::INTC_LINE_VIF0 + m_number);
 			m_interruptDelayTicks = 0;
+			m_hasPendingInterrupt.store(false, std::memory_order_relaxed);
+	m_fdrActive.store(false, std::memory_order_relaxed);
+	m_visActive.store(false, std::memory_order_relaxed);
+	m_markSet.store(false, std::memory_order_relaxed);
 		}
 	}
 }
@@ -332,6 +346,10 @@ void CVif::LoadState(Framework::CZipArchiveReader& archive)
 		m_fifoIndex = registerFile.GetRegister32(STATE_REGS_FIFOINDEX);
 		m_incomingFifoDelay = registerFile.GetRegister32(STATE_REGS_INCOMINGFIFODELAY);
 		m_interruptDelayTicks = registerFile.GetRegister32(STATE_REGS_INTERRUPTDELAYTICKS);
+		m_hasPendingInterrupt.store(m_interruptDelayTicks != 0, std::memory_order_relaxed);
+		m_fdrActive.store(m_STAT.nFDR != 0, std::memory_order_release);
+		m_visActive.store(m_STAT.nVIS != 0, std::memory_order_release);
+		m_markSet.store(m_STAT.nMRK != 0, std::memory_order_release);
 		m_stream.SetBuffer(registerFile.GetRegister128(STATE_REGS_STREAM_BUFFER));
 		m_stream.SetBufferPosition(registerFile.GetRegister32(STATE_REGS_STREAM_BUFFERPOSITION));
 	}
@@ -377,6 +395,35 @@ uint32 CVif::ReceiveDMA(uint32 address, uint32 qwc, uint32 unused, bool tagInclu
 	remainingSize /= 0x10;
 
 	return qwc - remainingSize;
+}
+
+void CVif::ReceiveBufferedDMA(uint8* data, uint32 size, bool tagIncluded)
+{
+	while(m_STAT.nVEW && !m_vpu.IsVuReady())
+	{
+		m_vpu.Execute(5000);
+	}
+
+	m_stream.SetBufferParams(data, size, tagIncluded);
+	ProcessPacket(m_stream);
+
+	while(m_stream.GetRemainingDmaTransferSize() != 0 && !m_STAT.nVIS)
+	{
+		if(!m_vpu.IsVuReady())
+		{
+			m_vpu.Execute(5000);
+		}
+		else
+		{
+			uint32 prev = m_stream.GetRemainingDmaTransferSize();
+			ProcessPacket(m_stream);
+			if(m_stream.GetRemainingDmaTransferSize() == prev) break;
+		}
+	}
+	while(!m_vpu.IsVuReady())
+	{
+		m_vpu.Execute(5000);
+	}
 }
 
 bool CVif::IsWaitingForProgramEnd() const
@@ -446,9 +493,11 @@ void CVif::ProcessPacket(StreamType& stream)
 			if(m_CODE.nCMD != CODE_CMD_MARK)
 			{
 				m_STAT.nVIS = 1;
+				m_visActive.store(true, std::memory_order_release);
 			}
 			m_STAT.nINT = 1;
 			m_interruptDelayTicks = 0x1000;
+			m_hasPendingInterrupt.store(true, std::memory_order_release);
 		}
 
 		switch(m_CODE.nCMD)
@@ -508,6 +557,7 @@ void CVif::ExecuteCommand(StreamType& stream, CODE nCommand)
 	case CODE_CMD_MARK:
 		m_MARK = nCommand.nIMM;
 		m_STAT.nMRK = 1;
+		m_markSet.store(true, std::memory_order_release);
 		break;
 	case CODE_CMD_FLUSHE:
 		if(!m_vpu.IsVuReady())
@@ -1004,6 +1054,16 @@ void CVif::CFifoStream::SetFifoParams(uint8* source, uint32 size)
 	m_nextAddress = 0;
 	m_endAddress = size;
 	m_tagIncluded = false;
+	SyncBuffer();
+}
+
+void CVif::CFifoStream::SetBufferParams(uint8* source, uint32 size, bool tagIncluded)
+{
+	m_source = source;
+	m_startAddress = 0;
+	m_nextAddress = 0;
+	m_endAddress = size;
+	m_tagIncluded = tagIncluded;
 	SyncBuffer();
 }
 

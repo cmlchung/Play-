@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "AppConfig.h"
+#include "ArcadeUtils.h"
 #include "BootablesProcesses.h"
 #include "BootablesDbClient.h"
 #include "TheGamesDbClient.h"
@@ -41,6 +42,10 @@ static void BootableLog(const char* format, ...)
 
 bool DoesBootableExist(const fs::path& filePath)
 {
+	if(BootableUtils::IsBootableArcadeDefPath(filePath))
+	{
+		return ArcadeUtils::DoesArcadeDefExist(filePath);
+	}
 	//TODO: Properly support S3 paths. Also, beware when implementing this because Android
 	//      might complain about network access being done on the main thread.
 	static const char* s3ImagePathPrefix = "//s3/";
@@ -120,6 +125,12 @@ void ScanBootables(const fs::path& parentPath, bool recursive)
 					continue;
 				}
 				BootableLog("registering... ");
+#ifdef __ANDROID__
+				{
+					std::string relPath = path.parent_path().filename().string() + "/" + path.filename().string();
+					ArcadeUtils::RegisterAndroidArcadeRomFile(relPath, path.string());
+				}
+#endif
 				bool success = TryRegisterBootable(path);
 				BootableLog("result = %d\r\n", static_cast<int>(success));
 			}

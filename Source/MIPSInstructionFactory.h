@@ -32,6 +32,8 @@ protected:
 	void ComputeMemAccessAddrNoXlat();
 	void ComputeMemAccessRefIdx(uint32);
 	void ComputeMemAccessPageRef();
+	bool UseFastMem() const;
+	void ComputeFastMemRefIdx(uint32);
 
 	void CheckTLBExceptions(bool);
 	void CheckTrap();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "Types.h"
 #include "zip/ZipArchiveWriter.h"
 #include "zip/ZipArchiveReader.h"
@@ -7,9 +8,11 @@
 #include "../Profiler.h"
 
 class CDMAC;
+struct CPlayExtensionAccess;
 
 class CGIF
 {
+	friend struct CPlayExtensionAccess;
 public:
 	enum REGISTER
 	{
@@ -59,6 +62,8 @@ public:
 	void CountTicks(uint32);
 
 	uint32 GetRegister(uint32);
+	uint32 GetStatFast() const;
+	bool HasUsedPath3Mask() const { return m_path3MaskUsed.load(std::memory_order_acquire); }
 	void SetRegister(uint32, uint32);
 
 	CGSHandler* GetGsHandler();
@@ -101,6 +106,7 @@ private:
 	void DisassembleSet(uint32, uint32);
 
 	bool m_path3Masked = false;
+	std::atomic<bool> m_path3MaskUsed{false};
 	uint32 m_activePath = 0;
 	uint32 m_MODE = 0;
 

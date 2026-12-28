@@ -15,6 +15,7 @@ public:
 	void SetBlockNoClamping(BlockNoClampingSet);
 
 	void Reset() override;
+	void ClearActiveBlocksInRange(uint32, uint32, bool) override;
 
 protected:
 	typedef std::multimap<CachedBlockKey, BasicBlockPtr> CachedBlockMap;
@@ -25,6 +26,8 @@ protected:
 		uint32 hints;
 	};
 
+	void UpdateProgramCompileHints();
+
 	BasicBlockPtr BlockFactory(CMIPS&, uint32, uint32) override;
 	void PartitionFunction(uint32) override;
 
@@ -32,4 +35,6 @@ protected:
 	CachedBlockMap m_cachedBlocks;
 
 	BlockNoClampingSet m_blockNoClamping;
+	bool m_programFlagsDirty = true;
+	uint32 m_programCompileHints = 0;
 };

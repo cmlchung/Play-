@@ -6,9 +6,11 @@
 #include "zip/ZipArchiveReader.h"
 
 class CGSHandler;
+struct CPlayExtensionAccess;
 
 class CTimer
 {
+	friend struct CPlayExtensionAccess;
 public:
 	enum
 	{

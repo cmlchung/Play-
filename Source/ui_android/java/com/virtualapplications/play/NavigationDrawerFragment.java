@@ -93,6 +93,7 @@ public class NavigationDrawerFragment extends Fragment
 						getString(R.string.file_list_recent),
 						getString(R.string.file_list_default),
 						getString(R.string.file_list_homebrew),
+						getString(R.string.file_list_arcade),
 				}));
 		//Thunder07: Using 'post' might seem weird, but thats the only way I found for setting the selection
 		//highlight on startup, every other way returns null.
@@ -110,6 +111,7 @@ public class NavigationDrawerFragment extends Fragment
 				android.R.layout.simple_list_item_activated_1,
 				android.R.id.text1,
 				new String[]{
+						getString(R.string.main_menu_lobby),
 						getString(R.string.main_menu_settings),
 						getString(R.string.main_menu_addfolder),
 						getString(R.string.main_menu_about),

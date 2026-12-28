@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     
-    <string name="app_name">Play!</string>
+    <string name="app_name">Play! GSD</string>
     
     <!-- Applciation Preferences -->
     
@@ -47,12 +47,10 @@
 		<item>2</item>
 	</string-array>
 
-	<string-array name="pref_emu_audio_spublockcount_values">
-		<item>400</item>
-		<item>200</item>
-		<item>100</item>
-		<item>50</item>
-		<item>10</item>
+	<string-array name="pref_emu_audio_latency_values">
+		<item>0</item>
+		<item>1</item>
+		<item>2</item>
 	</string-array>
 
 </resources>

@@ -1,22 +1,29 @@
 #include "settingsdialog.h"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <QFileDialog>
 #include <QMessageBox>
 #include "ui_settingsdialog.h"
+#include "PS2VM.h"
 #include "PS2VM_Preferences.h"
 #include "PreferenceDefs.h"
 #include "../gs/GSH_OpenGL/GSH_OpenGL.h"
 #include "QStringUtils.h"
+
+#ifdef HAS_SDL3_AUDIO
+#include "sound/SH_SDL3/SH_SDL3.h"
+#endif
 
 #ifdef HAS_GSH_VULKAN
 #include "gs/GSH_Vulkan/GSH_VulkanDeviceInfo.h"
 Q_DECLARE_METATYPE(GSH_Vulkan::VULKAN_DEVICE);
 #endif
 
-SettingsDialog::SettingsDialog(QWidget* parent)
+SettingsDialog::SettingsDialog(QWidget* parent, CPS2VM* virtualMachine)
     : QDialog(parent)
     , ui(new Ui::SettingsDialog)
+    , m_virtualMachine(virtualMachine)
 {
 	ui->setupUi(this);
 
@@ -62,6 +69,29 @@ SettingsDialog::SettingsDialog(QWidget* parent)
 	ui->comboBox_vulkan_device->blockSignals(false);
 	ui->comboBox_gs_selection->blockSignals(false);
 
+	ui->comboBox_audio_device->blockSignals(true);
+#ifdef HAS_SDL3_AUDIO
+	ui->comboBox_audio_device->addItem(tr("System Default"), QString());
+	const QString savedAudioDevice = QString::fromUtf8(CAppConfig::GetInstance().GetPreferenceString(PREF_AUDIO_OUTPUT_DEVICE));
+	bool savedDeviceFound = savedAudioDevice.isEmpty();
+	for(const auto& deviceName : CSH_SDL3::GetPlaybackDevices())
+	{
+		const QString qName = QString::fromUtf8(deviceName.c_str());
+		ui->comboBox_audio_device->addItem(qName, qName);
+		if(qName == savedAudioDevice)
+		{
+			savedDeviceFound = true;
+		}
+	}
+	if(!savedDeviceFound)
+	{
+		ui->comboBox_audio_device->addItem(savedAudioDevice + tr(" (Unavailable)"), savedAudioDevice);
+	}
+#else
+	ui->audio_device_widget->hide();
+#endif
+	ui->comboBox_audio_device->blockSignals(false);
+
 	LoadPreferences();
 	connect(ui->listWidget, &QListWidget::currentItemChanged, this, &SettingsDialog::changePage);
 }
@@ -88,17 +118,63 @@ void SettingsDialog::LoadPreferences()
 	ui->edit_arcadeRoms_dir->setText(PathToQString(CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ARCADEROMS_DIRECTORY)));
 	ui->checkBox_enableArcadeIOServer->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_PS2_ARCADE_IO_SERVER_ENABLED));
 	ui->lineEdit_arcadeIOServerPort->setText(QString::number(CAppConfig::GetInstance().GetPreferenceInteger(PREF_PS2_ARCADE_IO_SERVER_PORT)));
+	int arcadeEthernetPort = CAppConfig::GetInstance().GetPreferenceInteger(PREF_PS2_ARCADE_ETHERNET_PORT);
+	ui->lineEdit_arcadeEthernetPort->setText(arcadeEthernetPort > 0 ? QString::number(arcadeEthernetPort) : QString());
+	ui->lineEdit_arcadeEthernetTarget->setText(QString::fromUtf8(CAppConfig::GetInstance().GetPreferenceString(PREF_PS2_ARCADE_ETHERNET_TARGET)));
 
-	int factor = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSH_OPENGL_RESOLUTION_FACTOR);
-	int factor_index = std::log2(factor);
+	static constexpr int s_resolutionFactors[] = {1, 125, 150, 2, 3, 4, 8};
+	int factor = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_RESOLUTION_FACTOR);
+	int factor_index = 0;
+	for(int i = 0; i < static_cast<int>(sizeof(s_resolutionFactors) / sizeof(s_resolutionFactors[0])); i++)
+	{
+		if(s_resolutionFactors[i] == factor)
+		{
+			factor_index = i;
+			break;
+		}
+	}
+	if(factor > 8 && factor != 125 && factor != 150)
+	{
+		factor_index = 6; // clamp legacy 16x -> 8x
+	}
 	ui->comboBox_res_multiplyer->setCurrentIndex(factor_index);
 	ui->checkBox_widescreenOutput->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN));
 	ui->checkBox_enable_gs_ram_reads->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_GS_RAM_READS_ENABLED));
 	ui->checkBox_force_bilinear_filtering->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSH_OPENGL_FORCEBILINEARTEXTURES));
 	ui->comboBox_gs_selection->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_VIDEO_GS_HANDLER));
+	ui->comboBox_vulkan_present_mode->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE));
+	ui->comboBox_postprocess_mode->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE));
 
 	ui->checkBox_enable_audio->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREFERENCE_AUDIO_ENABLEOUTPUT));
-	ui->spinBox_spuBlockCount->setValue(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT));
+	ui->checkBox_mute_focus_lost->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_AUDIO_MUTEWHENFOCUSLOST));
+
+	const int audioVolume = std::clamp<int>(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_VOLUME), 0, 100);
+	ui->horizontalSlider_audio_volume->blockSignals(true);
+	ui->horizontalSlider_audio_volume->setValue(audioVolume);
+	ui->horizontalSlider_audio_volume->blockSignals(false);
+	ui->label_audio_volume_value->setText(QString("%1%").arg(audioVolume));
+
+	const int audioLatency = std::clamp<int>(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_LATENCY), 0, 2);
+	ui->comboBox_audio_latency->blockSignals(true);
+	ui->comboBox_audio_latency->setCurrentIndex(audioLatency);
+	ui->comboBox_audio_latency->blockSignals(false);
+
+#ifdef HAS_SDL3_AUDIO
+	const QString savedAudioDevice = QString::fromUtf8(CAppConfig::GetInstance().GetPreferenceString(PREF_AUDIO_OUTPUT_DEVICE));
+	int audioDeviceIndex = 0;
+	for(int i = 0; i < ui->comboBox_audio_device->count(); i++)
+	{
+		if(ui->comboBox_audio_device->itemData(i).toString() == savedAudioDevice)
+		{
+			audioDeviceIndex = i;
+			break;
+		}
+	}
+	ui->comboBox_audio_device->blockSignals(true);
+	ui->comboBox_audio_device->setCurrentIndex(audioDeviceIndex);
+	ui->comboBox_audio_device->blockSignals(false);
+#endif
+
 	ui->comboBox_presentation_mode->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_PRESENTATION_MODE));
 }
 
@@ -142,6 +218,16 @@ void SettingsDialog::on_lineEdit_arcadeIOServerPort_textChanged(const QString& v
 	CAppConfig::GetInstance().SetPreferenceInteger(PREF_PS2_ARCADE_IO_SERVER_PORT, value.toInt());
 }
 
+void SettingsDialog::on_lineEdit_arcadeEthernetPort_textChanged(const QString& value)
+{
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_PS2_ARCADE_ETHERNET_PORT, value.trimmed().toInt());
+}
+
+void SettingsDialog::on_lineEdit_arcadeEthernetTarget_textChanged(const QString& value)
+{
+	CAppConfig::GetInstance().SetPreferenceString(PREF_PS2_ARCADE_ETHERNET_TARGET, value.trimmed().toUtf8().constData());
+}
+
 //Video Page ---------------------------------
 
 void SettingsDialog::on_checkBox_widescreenOutput_clicked(bool checked)
@@ -173,6 +259,16 @@ void SettingsDialog::on_comboBox_vulkan_device_currentIndexChanged(int index)
 #endif
 }
 
+void SettingsDialog::on_comboBox_vulkan_present_mode_currentIndexChanged(int index)
+{
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE, index);
+}
+
+void SettingsDialog::on_comboBox_postprocess_mode_currentIndexChanged(int index)
+{
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE, index);
+}
+
 void SettingsDialog::on_button_vulkanDeviceInfo_clicked()
 {
 #if HAS_GSH_VULKAN
@@ -188,8 +284,10 @@ void SettingsDialog::on_comboBox_presentation_mode_currentIndexChanged(int index
 
 void SettingsDialog::on_comboBox_res_multiplyer_currentIndexChanged(int index)
 {
-	int factor = pow(2, index);
-	CAppConfig::GetInstance().SetPreferenceInteger(PREF_CGSH_OPENGL_RESOLUTION_FACTOR, factor);
+	static constexpr int s_resolutionFactors[] = {1, 125, 150, 2, 3, 4, 8};
+	constexpr int count = static_cast<int>(sizeof(s_resolutionFactors) / sizeof(s_resolutionFactors[0]));
+	if(index < 0 || index >= count) index = 0;
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_CGSHANDLER_RESOLUTION_FACTOR, s_resolutionFactors[index]);
 }
 
 //Audio Page ---------------------------------
@@ -199,7 +297,29 @@ void SettingsDialog::on_checkBox_enable_audio_clicked(bool checked)
 	CAppConfig::GetInstance().SetPreferenceBoolean(PREFERENCE_AUDIO_ENABLEOUTPUT, checked);
 }
 
-void SettingsDialog::on_spinBox_spuBlockCount_valueChanged(int value)
+void SettingsDialog::on_checkBox_mute_focus_lost_clicked(bool checked)
 {
-	CAppConfig::GetInstance().SetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, value);
+	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_AUDIO_MUTEWHENFOCUSLOST, checked);
+}
+
+void SettingsDialog::on_horizontalSlider_audio_volume_valueChanged(int value)
+{
+	value = std::clamp<int>(value, 0, 100);
+	ui->label_audio_volume_value->setText(QString("%1%").arg(value));
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_AUDIO_VOLUME, value);
+	if(m_virtualMachine)
+	{
+		m_virtualMachine->SetAudioVolume(value);
+	}
+}
+
+void SettingsDialog::on_comboBox_audio_latency_currentIndexChanged(int index)
+{
+	CAppConfig::GetInstance().SetPreferenceInteger(PREF_AUDIO_LATENCY, std::clamp<int>(index, 0, 2));
+}
+
+void SettingsDialog::on_comboBox_audio_device_currentIndexChanged(int index)
+{
+	const QString deviceName = ui->comboBox_audio_device->itemData(index).toString();
+	CAppConfig::GetInstance().SetPreferenceString(PREF_AUDIO_OUTPUT_DEVICE, deviceName.toUtf8().constData());
 }

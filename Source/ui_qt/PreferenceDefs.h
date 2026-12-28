@@ -6,3 +6,4 @@
 #define PREF_UI_SHOWEXITCONFIRMATION "ui.showexitconfirmation"
 #define PREF_VIDEO_GS_HANDLER "video.gshandler"
 #define PREF_INPUT_PAD1_PROFILE "input.pad1.profile"
+#define PREF_INPUT_PAD1_AUTO_GAMEPAD_PROFILE "input.pad1.autogamepadprofile"

@@ -1,5 +1,11 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include "AlignedAlloc.h"
 #include "../COP_SCU.h"
 #include "../COP_FPU.h"
@@ -19,10 +25,13 @@
 
 #include "signal/Signal.h"
 
+struct CPlayExtensionAccess;
+
 namespace Ee
 {
 	class CSubSystem
 	{
+		friend struct ::CPlayExtensionAccess;
 	public:
 		CSubSystem(uint8*, CIopBios&);
 		virtual ~CSubSystem();
@@ -41,6 +50,10 @@ namespace Ee
 		void SetVpu0(std::shared_ptr<CVpu>);
 		void SetVpu1(std::shared_ptr<CVpu>);
 
+		void SyncVpu1();
+		bool IsMtvuEnabled() const { return m_mtvuEnabled; }
+
+		uint8* m_fastMemBase = nullptr;
 		uint8* m_ram = nullptr;
 		uint8* m_bios = nullptr;
 		uint8* m_spr = nullptr;
@@ -93,6 +106,15 @@ namespace Ee
 		void Vu0StateChanged(CVpu::VU_STATE);
 
 		uint32 Vu1MicroMemWriteHandler(uint32, uint32);
+		uint32 Vu1MicroMemReadHandler(uint32);
+		uint32 Vu1MemReadHandler(uint32);
+		uint32 Vu1MemWriteHandler(uint32, uint32);
+
+		uint32 ReceiveVif1Dma(uint32, uint32, uint32, bool);
+		uint32 ReceiveGifDma(uint32, uint32, uint32, bool);
+		void StartMtvuThread();
+		void StopMtvuThread();
+		void MtvuThreadProc();
 
 		uint32 Vu1IoPortReadHandler(uint32);
 		uint32 Vu1IoPortWriteHandler(uint32, uint32);
@@ -112,6 +134,26 @@ namespace Ee
 
 		StatusRegisterCheckerMap m_statusRegisterCheckers;
 		bool m_isIdle = false;
+
+		struct MtvuPacket
+		{
+			uint32 offset;
+			uint32 size;
+			bool tagIncluded;
+		};
+		static constexpr uint32 MTVU_RING_SIZE = 16 * 1024 * 1024;
+		bool m_mtvuEnabled = false;
+		std::vector<uint8> m_mtvuRing;
+		uint32 m_mtvuWritePos = 0;
+		std::deque<MtvuPacket> m_mtvuQueue;
+		std::mutex m_mtvuMutex;
+		std::condition_variable m_mtvuWorkCv;
+		std::condition_variable m_mtvuDoneCv;
+		std::atomic<uint32> m_mtvuPending{0};
+		std::atomic<bool> m_mtvuBusy{false};
+		bool m_mtvuStop = false;
+		bool m_mtvuWaitingDone = false;
+		std::thread m_mtvuThread;
 
 		CMA_VU m_MAVU0;
 		CMA_VU m_MAVU1;

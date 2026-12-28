@@ -51,6 +51,7 @@ private:
 
 	void SetCCBit(bool, uint32);
 	void PushCCBit(uint32);
+	void EmitFpClampS();
 
 	static InstructionFuncConstant m_opGeneral[0x20];
 	static InstructionFuncConstant m_opSingle[0x40];

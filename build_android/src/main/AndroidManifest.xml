@@ -1,11 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:tools="http://schemas.android.com/tools"
 	xmlns:android="http://schemas.android.com/apk/res/android">
-	<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-	<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+	<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+	<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 	<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 	<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 	<uses-permission android:name="android.permission.INTERNET" />
+	<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+	<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+	<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+	<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 	<uses-feature
 		android:glEsVersion="0x00030000"
 		android:required="true" />
@@ -62,12 +66,36 @@
 			android:name=".EmulatorActivity"
 			android:configChanges="orientation|locale|keyboard|keyboardHidden|navigation"
 			android:screenOrientation="sensorLandscape"
-			android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+			android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+			android:exported="false">
 		</activity>
 		<activity
 			android:name=".SettingsActivity"
 			android:configChanges="orientation|locale|keyboard|keyboardHidden|navigation"
+			android:exported="false"
 			>
 		</activity>
+		<activity
+			android:name=".LobbyActivity"
+			android:configChanges="orientation|locale|keyboard|keyboardHidden|navigation|screenSize|screenLayout"
+			android:label="@string/main_menu_lobby"
+			android:launchMode="singleTop"
+			android:exported="false"
+			>
+		</activity>
+		<service
+			android:name=".LobbyForegroundService"
+			android:exported="false"
+			android:foregroundServiceType="dataSync"
+			/>
+		<provider
+			android:name="androidx.core.content.FileProvider"
+			android:authorities="${applicationId}.fileprovider"
+			android:exported="false"
+			android:grantUriPermissions="true">
+			<meta-data
+				android:name="android.support.FILE_PROVIDER_PATHS"
+				android:resource="@xml/file_paths" />
+		</provider>
     </application>
 </manifest> 

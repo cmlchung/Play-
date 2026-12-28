@@ -217,6 +217,8 @@ public:
 	Iop::CCdvdfsv* GetCdvdfsv();
 	Iop::CMcServ* GetMcServ();
 	Iop::CUsbd* GetUsbd();
+	void SetEeRam(uint8* eeRam) { m_eeRam = eeRam; }
+	uint8* GetEeRam() const { return m_eeRam; }
 #endif
 	bool RegisterModule(const Iop::ModulePtr&);
 	bool ReleaseModule(const std::string&);
@@ -706,6 +708,7 @@ private:
 	Iop::CdvdfsvPtr m_cdvdfsv;
 	Iop::PowerOffPtr m_powerOff;
 	Iop::UsbdPtr m_usbd;
+	uint8* m_eeRam = nullptr;
 
 	std::map<std::string, Iop::ModulePtr> m_hleModules;
 #endif

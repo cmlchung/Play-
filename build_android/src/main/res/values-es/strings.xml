@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">Habilitar Salida de Audio</string>
 	<string name="pref_emu_audio_enable_output_summary">Habilita la salida de audio</string>
 
-	<string name="pref_emu_audio_spublockcount_title">Tamaño del Buffer</string>
-
 	<string name="preferences_screen_ui">Ajustes de la Interfaz de Usuario</string>
 
 	<string name="preferences_ui">Opciones de almacenamiento</string>
@@ -124,14 +122,6 @@
 		<item>Pantalla Completa</item>
 		<item>Pantalla Ajustada (Opción Predeterminada)</item>
 		<item>Tamaño Original</item>
-	</string-array>
-
-	<string-array name="pref_emu_audio_spublockcount_entries">
-		<item>400</item>
-		<item>200</item>
-		<item>100</item>
-		<item>50</item>
-		<item>10</item>
 	</string-array>
 
 	<!-- Emulator Drawer -->

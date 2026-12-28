@@ -509,6 +509,7 @@ void CMA_MIPSIV::COP2()
 	auto cop = m_pCtx->m_pCOP[2];
 	if(cop)
 	{
+		cop->SetCompileHints(m_compileHints);
 		cop->CompileInstruction(m_nAddress, m_codeGen, m_pCtx, m_instrPosition);
 	}
 	else
@@ -737,6 +738,7 @@ void CMA_MIPSIV::LWC1()
 {
 	if(m_pCtx->m_pCOP[1] != NULL)
 	{
+		m_pCtx->m_pCOP[1]->SetCompileHints(m_compileHints);
 		m_pCtx->m_pCOP[1]->CompileInstruction(m_nAddress, m_codeGen, m_pCtx, m_instrPosition);
 	}
 	else
@@ -756,6 +758,7 @@ void CMA_MIPSIV::LDC2()
 {
 	if(m_pCtx->m_pCOP[2] != NULL)
 	{
+		m_pCtx->m_pCOP[2]->SetCompileHints(m_compileHints);
 		m_pCtx->m_pCOP[2]->CompileInstruction(m_nAddress, m_codeGen, m_pCtx, m_instrPosition);
 	}
 	else
@@ -769,6 +772,14 @@ void CMA_MIPSIV::LD()
 {
 	if(!Ensure64BitRegs()) return;
 	if(m_nRT == 0) return;
+
+	if(UseFastMem())
+	{
+		ComputeFastMemRefIdx(8);
+		m_codeGen->Load64FromRefIdx(1);
+		m_codeGen->PullRel64(offsetof(CMIPS, m_State.nGPR[m_nRT]));
+		return;
+	}
 
 	ComputeMemAccessPageRef();
 
@@ -799,6 +810,7 @@ void CMA_MIPSIV::SWC1()
 {
 	if(m_pCtx->m_pCOP[1] != NULL)
 	{
+		m_pCtx->m_pCOP[1]->SetCompileHints(m_compileHints);
 		m_pCtx->m_pCOP[1]->CompileInstruction(m_nAddress, m_codeGen, m_pCtx, m_instrPosition);
 	}
 	else
@@ -812,6 +824,7 @@ void CMA_MIPSIV::SDC2()
 {
 	if(m_pCtx->m_pCOP[2] != NULL)
 	{
+		m_pCtx->m_pCOP[2]->SetCompileHints(m_compileHints);
 		m_pCtx->m_pCOP[2]->CompileInstruction(m_nAddress, m_codeGen, m_pCtx, m_instrPosition);
 	}
 	else
@@ -824,6 +837,14 @@ void CMA_MIPSIV::SDC2()
 void CMA_MIPSIV::SD()
 {
 	if(!Ensure64BitRegs()) return;
+
+	if(UseFastMem())
+	{
+		ComputeFastMemRefIdx(8);
+		m_codeGen->PushRel64(offsetof(CMIPS, m_State.nGPR[m_nRT]));
+		m_codeGen->Store64AtRefIdx(1);
+		return;
+	}
 
 	ComputeMemAccessPageRef();
 

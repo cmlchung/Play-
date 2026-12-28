@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">Nyalakan audio</string>
 	<string name="pref_emu_audio_enable_output_summary">Menyalakan output audio</string>
 
-	<string name="pref_emu_audio_spublockcount_title">Ukuran Buffer</string>
-
 	<string name="preferences_screen_ui">Pengaturan UI</string>
 
 	<string name="preferences_ui">Pengaturan Penyimpanan</string>

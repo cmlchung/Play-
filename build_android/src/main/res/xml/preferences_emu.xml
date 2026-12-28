@@ -90,14 +90,24 @@
             android:title="@string/pref_emu_audio_enable_output_title"
             app:iconSpaceReserved="false" />
 
+        <SeekBarPreference
+            android:defaultValue="100"
+            android:key="audio.volume"
+            android:max="100"
+            android:persistent="false"
+            android:title="@string/pref_emu_audio_volume_title"
+            app:iconSpaceReserved="false"
+            app:min="0"
+            app:showSeekBarValue="true" />
+
         <ListPreference
-            android:defaultValue="400"
-            android:entries="@array/pref_emu_audio_spublockcount_entries"
-            android:entryValues="@array/pref_emu_audio_spublockcount_values"
-            android:key="audio.spublockcount"
+            android:defaultValue="1"
+            android:entries="@array/pref_emu_audio_latency_entries"
+            android:entryValues="@array/pref_emu_audio_latency_values"
+            android:key="audio.latency"
             android:negativeButtonText="@null"
             android:positiveButtonText="@null"
-            android:title="@string/pref_emu_audio_spublockcount_title"
+            android:title="@string/pref_emu_audio_latency_title"
             app:iconSpaceReserved="false"
             app:useSimpleSummaryProvider="true" />
     </PreferenceCategory>

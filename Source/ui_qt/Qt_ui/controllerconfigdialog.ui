@@ -282,11 +282,22 @@ QGroupBox::title {
     </widget>
    </item>
    <item row="2" column="0">
-    <widget class="QPushButton" name="ConfigAllButton">
-     <property name="text">
-      <string>Config All</string>
-     </property>
-    </widget>
+    <layout class="QHBoxLayout" name="horizontalLayout_configActions">
+     <item>
+      <widget class="QPushButton" name="ConfigAllButton">
+       <property name="text">
+        <string>Config All</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QPushButton" name="autoMapButton">
+       <property name="text">
+        <string>Auto-Map...</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
    </item>
    <item row="2" column="1">
     <widget class="QDialogButtonBox" name="buttonBox">

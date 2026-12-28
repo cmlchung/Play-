@@ -11,47 +11,13 @@
 static const char* s_andFunction =
     "float and(int a, int b)\r\n"
     "{\r\n"
-    "	int r = 0;\r\n"
-    "	int ha, hb;\r\n"
-    "	\r\n"
-    "	int m = int(min(float(a), float(b)));\r\n"
-    "	\r\n"
-    "	for(int k = 1; k <= m; k *= 2)\r\n"
-    "	{\r\n"
-    "		ha = a / 2;\r\n"
-    "		hb = b / 2;\r\n"
-    "		if(((a - ha * 2) != 0) && ((b - hb * 2) != 0))\r\n"
-    "		{\r\n"
-    "			r += k;\r\n"
-    "		}\r\n"
-    "		a = ha;\r\n"
-    "		b = hb;\r\n"
-    "	}\r\n"
-    "	\r\n"
-    "	return float(r);\r\n"
+    "	return float(a & b);\r\n"
     "}\r\n";
 
 static const char* s_orFunction =
     "float or(int a, int b)\r\n"
     "{\r\n"
-    "	int r = 0;\r\n"
-    "	int ha, hb;\r\n"
-    "	\r\n"
-    "	int m = int(max(float(a), float(b)));\r\n"
-    "	\r\n"
-    "	for(int k = 1; k <= m; k *= 2)\r\n"
-    "	{\r\n"
-    "		ha = a / 2;\r\n"
-    "		hb = b / 2;\r\n"
-    "		if(((a - ha * 2) != 0) || ((b - hb * 2) != 0))\r\n"
-    "		{\r\n"
-    "			r += k;\r\n"
-    "		}\r\n"
-    "		a = ha;\r\n"
-    "		b = hb;\r\n"
-    "	}\r\n"
-    "	\r\n"
-    "	return float(r);\r\n"
+    "	return float(a | b);\r\n"
     "}\r\n";
 
 Framework::OpenGl::ProgramPtr CGSH_OpenGL::GenerateShader(const SHADERCAPS& caps)
@@ -85,8 +51,18 @@ Framework::OpenGl::ProgramPtr CGSH_OpenGL::GenerateShader(const SHADERCAPS& caps
 
 Framework::OpenGl::CShader CGSH_OpenGL::GenerateVertexShader(const SHADERCAPS& caps)
 {
+	bool alphaTestCanDiscardDepth = (caps.hasAlphaTest) && ((caps.alphaFailMethod == ALPHA_TEST_FAIL_FBONLY) || (caps.alphaFailMethod == ALPHA_TEST_FAIL_RGBONLY));
+	bool useFramebufferFetchDepth = alphaTestCanDiscardDepth && m_hasFramebufferFetchDepthExtension;
+	bool useVertexDepth = !useFramebufferFetchDepth && m_hasClipControl;
+	bool hasRegionClamp = (caps.texClampS >= TEXTURE_CLAMP_MODE_REGION_CLAMP) || (caps.texClampT >= TEXTURE_CLAMP_MODE_REGION_CLAMP);
+	bool useTextureGather = m_hasTextureGather && caps.isIndexedTextureSource() && caps.texBilinearFilter && !hasRegionClamp;
+
 	std::stringstream shaderBuilder;
-	shaderBuilder << GLSL_VERSION << std::endl;
+#ifdef GLES_COMPATIBILITY
+	shaderBuilder << (useTextureGather ? "#version 310 es" : GLSL_VERSION) << std::endl;
+#else
+	shaderBuilder << (useTextureGather ? "#version 400" : GLSL_VERSION) << std::endl;
+#endif
 
 	shaderBuilder << "layout(std140) uniform VertexParams" << std::endl;
 	shaderBuilder << "{" << std::endl;
@@ -99,7 +75,10 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateVertexShader(const SHADERCAPS& c
 	shaderBuilder << "in vec4 a_color;" << std::endl;
 	shaderBuilder << "in vec3 a_texCoord;" << std::endl;
 
-	shaderBuilder << "out float v_depth;" << std::endl;
+	if(!useVertexDepth)
+	{
+		shaderBuilder << "out float v_depth;" << std::endl;
+	}
 	shaderBuilder << "out vec4 v_color;" << std::endl;
 	shaderBuilder << "out vec3 v_texCoord;" << std::endl;
 	if(caps.hasFog)
@@ -111,14 +90,26 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateVertexShader(const SHADERCAPS& c
 	shaderBuilder << "void main()" << std::endl;
 	shaderBuilder << "{" << std::endl;
 	shaderBuilder << "	vec4 texCoord = g_texMatrix * vec4(a_texCoord, 1);" << std::endl;
-	shaderBuilder << "	v_depth = float(a_depth) / 4294967296.0;" << std::endl;
+	shaderBuilder << "	float depth = float(a_depth) / 4294967296.0;" << std::endl;
+	if(!useVertexDepth)
+	{
+		shaderBuilder << "	v_depth = depth;" << std::endl;
+	}
 	shaderBuilder << "	v_color = a_color;" << std::endl;
 	shaderBuilder << "	v_texCoord = texCoord.xyz;" << std::endl;
 	if(caps.hasFog)
 	{
 		shaderBuilder << "	v_fog = a_fog;" << std::endl;
 	}
-	shaderBuilder << "	gl_Position = g_projMatrix * vec4(a_position, 0, 1);" << std::endl;
+	if(useVertexDepth)
+	{
+		// GL_ZERO_TO_ONE clip control is active: depth maps directly to [0, 1] with full Reverse-Z precision.
+		shaderBuilder << "	gl_Position = g_projMatrix * vec4(a_position, depth, 1.0);" << std::endl;
+	}
+	else
+	{
+		shaderBuilder << "	gl_Position = g_projMatrix * vec4(a_position, 0.0, 1.0);" << std::endl;
+	}
 	shaderBuilder << "}" << std::endl;
 
 	auto shaderSource = shaderBuilder.str();
@@ -136,11 +127,19 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateVertexShader(const SHADERCAPS& c
 Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS& caps)
 {
 	bool alphaTestCanDiscardDepth = (caps.hasAlphaTest) && ((caps.alphaFailMethod == ALPHA_TEST_FAIL_FBONLY) || (caps.alphaFailMethod == ALPHA_TEST_FAIL_RGBONLY));
-	bool useFramebufferFetch = (caps.hasAlphaBlend || caps.hasAlphaTest || caps.hasDestAlphaTest) && m_hasFramebufferFetchExtension;
+	bool alphaTestNeedsFramebufferFetch = (caps.hasAlphaTest) && (caps.alphaFailMethod != ALPHA_TEST_FAIL_KEEP);
+	bool useFramebufferFetch = (caps.hasAlphaBlend || alphaTestNeedsFramebufferFetch || caps.hasDestAlphaTest) && m_hasFramebufferFetchExtension;
 	bool useFramebufferFetchDepth = alphaTestCanDiscardDepth && m_hasFramebufferFetchDepthExtension;
+	bool useVertexDepth = !useFramebufferFetchDepth && m_hasClipControl;
+	bool hasRegionClamp = (caps.texClampS >= TEXTURE_CLAMP_MODE_REGION_CLAMP) || (caps.texClampT >= TEXTURE_CLAMP_MODE_REGION_CLAMP);
+	bool useTextureGather = m_hasTextureGather && caps.isIndexedTextureSource() && caps.texBilinearFilter && !hasRegionClamp;
 
 	std::stringstream shaderBuilder;
-	shaderBuilder << GLSL_VERSION << std::endl;
+#ifdef GLES_COMPATIBILITY
+	shaderBuilder << (useTextureGather ? "#version 310 es" : GLSL_VERSION) << std::endl;
+#else
+	shaderBuilder << (useTextureGather ? "#version 400" : GLSL_VERSION) << std::endl;
+#endif
 
 	if(useFramebufferFetch)
 	{
@@ -153,7 +152,10 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
 
 	shaderBuilder << "precision mediump float;" << std::endl;
 
-	shaderBuilder << "in highp float v_depth;" << std::endl;
+	if(!useVertexDepth)
+	{
+		shaderBuilder << "in highp float v_depth;" << std::endl;
+	}
 	shaderBuilder << "in vec4 v_color;" << std::endl;
 	shaderBuilder << "in highp vec3 v_texCoord;" << std::endl;
 	if(caps.hasFog)
@@ -179,10 +181,10 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
 
 	shaderBuilder << "layout(std140) uniform FragmentParams" << std::endl;
 	shaderBuilder << "{" << std::endl;
-	shaderBuilder << "	vec2 g_textureSize;" << std::endl;
-	shaderBuilder << "	vec2 g_texelSize;" << std::endl;
-	shaderBuilder << "	vec2 g_clampMin;" << std::endl;
-	shaderBuilder << "	vec2 g_clampMax;" << std::endl;
+	shaderBuilder << "	highp vec2 g_textureSize;" << std::endl;
+	shaderBuilder << "	highp vec2 g_texelSize;" << std::endl;
+	shaderBuilder << "	highp vec2 g_clampMin;" << std::endl;
+	shaderBuilder << "	highp vec2 g_clampMax;" << std::endl;
 	shaderBuilder << "	float g_texA0;" << std::endl;
 	shaderBuilder << "	float g_texA1;" << std::endl;
 	shaderBuilder << "	uint g_alphaRef;" << std::endl;
@@ -241,56 +243,99 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
 	shaderBuilder << "	highp vec3 texCoord = v_texCoord;" << std::endl;
 	shaderBuilder << "	texCoord.st /= texCoord.p;" << std::endl;
 
-	if((caps.texClampS != TEXTURE_CLAMP_MODE_STD) || (caps.texClampT != TEXTURE_CLAMP_MODE_STD))
+	const bool indexedBilinear = caps.isIndexedTextureSource() && caps.texBilinearFilter;
+	if(!indexedBilinear && ((caps.texClampS != TEXTURE_CLAMP_MODE_STD) || (caps.texClampT != TEXTURE_CLAMP_MODE_STD)))
 	{
 		shaderBuilder << "	texCoord.st *= g_textureSize.st;" << std::endl;
-		shaderBuilder << GenerateTexCoordClampingSection(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampS), "s");
-		shaderBuilder << GenerateTexCoordClampingSection(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampT), "t");
+		if(caps.texSourceMode == TEXTURE_SOURCE_MODE_STD && caps.texBilinearFilter && caps.texClampS == TEXTURE_CLAMP_MODE_REGION_CLAMP)
+		{
+			shaderBuilder << "	texCoord.s = clamp(texCoord.s, g_clampMin.s + 0.5, g_clampMax.s + 0.5);" << std::endl;
+		}
+		else
+		{
+			shaderBuilder << GenerateTexCoordClampingSection(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampS), "s");
+		}
+		if(caps.texSourceMode == TEXTURE_SOURCE_MODE_STD && caps.texBilinearFilter && caps.texClampT == TEXTURE_CLAMP_MODE_REGION_CLAMP)
+		{
+			shaderBuilder << "	texCoord.t = clamp(texCoord.t, g_clampMin.t + 0.5, g_clampMax.t + 0.5);" << std::endl;
+		}
+		else
+		{
+			shaderBuilder << GenerateTexCoordClampingSection(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampT), "t");
+		}
 		shaderBuilder << "	texCoord.st /= g_textureSize.st;" << std::endl;
 	}
 
 	shaderBuilder << "	vec4 textureColor = vec4(1, 1, 1, 1);" << std::endl;
 	if(caps.isIndexedTextureSource())
 	{
+		const int maxPalIdx = (caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX4) ? 15 : 255;
 		if(!caps.texBilinearFilter)
 		{
-			shaderBuilder << "	float colorIndex = texture(g_texture, texCoord.st).r * 255.0;" << std::endl;
-			if(caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX4)
-			{
-				shaderBuilder << "	float paletteTexelBias = 0.5 / 16.0;" << std::endl;
-				shaderBuilder << "	textureColor = expandAlpha(texture(g_palette, vec2(colorIndex / 16.0 + paletteTexelBias, 0)));" << std::endl;
-			}
-			else if(caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX8)
-			{
-				shaderBuilder << "	float paletteTexelBias = 0.5 / 256.0;" << std::endl;
-				shaderBuilder << "	textureColor = expandAlpha(texture(g_palette, vec2(colorIndex / 256.0 + paletteTexelBias, 0)));" << std::endl;
-			}
+			shaderBuilder << "	int colorIndex = clamp(int(texture(g_texture, texCoord.st).r * 255.0 + 0.5), 0, " << maxPalIdx << ");" << std::endl;
+			shaderBuilder << "	textureColor = expandAlpha(texelFetch(g_palette, ivec2(colorIndex, 0), 0));" << std::endl;
 		}
 		else
 		{
-			shaderBuilder << "	float tlIdx = texture(g_texture, texCoord.st                                     ).r * 255.0;" << std::endl;
-			shaderBuilder << "	float trIdx = texture(g_texture, texCoord.st + vec2(g_texelSize.x, 0)            ).r * 255.0;" << std::endl;
-			shaderBuilder << "	float blIdx = texture(g_texture, texCoord.st + vec2(0, g_texelSize.y)            ).r * 255.0;" << std::endl;
-			shaderBuilder << "	float brIdx = texture(g_texture, texCoord.st + vec2(g_texelSize.x, g_texelSize.y)).r * 255.0;" << std::endl;
-
-			if(caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX4)
+			// PS2 GS bilinear sampling centers texel i at i + 0.5 (matches GSH_VulkanDrawDesktop).
+			shaderBuilder << "	highp vec2 texPos = texCoord.st * g_textureSize - 0.5;" << std::endl;
+			shaderBuilder << "	highp vec2 texBase = floor(texPos);" << std::endl;
+			shaderBuilder << "	highp vec2 f = texPos - texBase;" << std::endl;
+			if(useTextureGather)
 			{
-				shaderBuilder << "	float paletteTexelBias = 0.5 / 16.0;" << std::endl;
-				shaderBuilder << "	vec4 tl = expandAlpha(texture(g_palette, vec2(tlIdx / 16.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 tr = expandAlpha(texture(g_palette, vec2(trIdx / 16.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 bl = expandAlpha(texture(g_palette, vec2(blIdx / 16.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 br = expandAlpha(texture(g_palette, vec2(brIdx / 16.0 + paletteTexelBias, 0)));" << std::endl;
+				// Snap gather UV to the exact center of the 2x2 quad (texBase + 1.0) / texSize so
+				// TMU fixed-point floor(uv * size - 0.5) = floor(texBase + 0.5) == texBase on all GPUs.
+				shaderBuilder << "	vec4 gathered = textureGather(g_texture, (texBase + 1.0) * g_texelSize, 0) * 255.0 + 0.5;" << std::endl;
+				shaderBuilder << "	ivec4 idx = clamp(ivec4(gathered), ivec4(0), ivec4(" << maxPalIdx << "));" << std::endl;
+				shaderBuilder << "	vec4 tl = expandAlpha(texelFetch(g_palette, ivec2(idx.w, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 tr = expandAlpha(texelFetch(g_palette, ivec2(idx.z, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 bl = expandAlpha(texelFetch(g_palette, ivec2(idx.x, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 br = expandAlpha(texelFetch(g_palette, ivec2(idx.y, 0), 0));" << std::endl;
 			}
-			else if(caps.texSourceMode == TEXTURE_SOURCE_MODE_IDX8)
+			else
 			{
-				shaderBuilder << "	float paletteTexelBias = 0.5 / 256.0;" << std::endl;
-				shaderBuilder << "	vec4 tl = expandAlpha(texture(g_palette, vec2(tlIdx / 256.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 tr = expandAlpha(texture(g_palette, vec2(trIdx / 256.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 bl = expandAlpha(texture(g_palette, vec2(blIdx / 256.0 + paletteTexelBias, 0)));" << std::endl;
-				shaderBuilder << "	vec4 br = expandAlpha(texture(g_palette, vec2(brIdx / 256.0 + paletteTexelBias, 0)));" << std::endl;
+				// Clamp/wrap the two texel coordinates individually (required for REGION_CLAMP/REGION_REPEAT
+				// so bilinear never reads past clampMax into neighboring atlas tiles).
+				auto emitClampTapAxis = [&](TEXTURE_CLAMP_MODE mode, const char* varName, const char* axis) {
+					switch(mode)
+					{
+					case TEXTURE_CLAMP_MODE_STD:
+						break;
+					case TEXTURE_CLAMP_MODE_CLAMP:
+					case TEXTURE_CLAMP_MODE_REGION_CLAMP:
+						shaderBuilder << "	" << varName << "." << axis << " = clamp(" << varName << "." << axis
+						              << ", g_clampMin." << axis << ", g_clampMax." << axis << ");" << std::endl;
+						break;
+					case TEXTURE_CLAMP_MODE_REGION_REPEAT:
+						shaderBuilder << "	" << varName << "." << axis << " = or(int(and(int(" << varName << "." << axis
+						              << "), int(g_clampMin." << axis << "))), int(g_clampMax." << axis << "));" << std::endl;
+						break;
+					case TEXTURE_CLAMP_MODE_REGION_REPEAT_SIMPLE:
+						shaderBuilder << "	" << varName << "." << axis << " = mod(" << varName << "." << axis
+						              << ", g_clampMin." << axis << ") + g_clampMax." << axis << ";" << std::endl;
+						break;
+					default:
+						break;
+					}
+				};
+				shaderBuilder << "	highp vec2 p0 = texBase;" << std::endl;
+				shaderBuilder << "	highp vec2 p1 = texBase + 1.0;" << std::endl;
+				emitClampTapAxis(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampS), "p0", "x");
+				emitClampTapAxis(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampS), "p1", "x");
+				emitClampTapAxis(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampT), "p0", "y");
+				emitClampTapAxis(static_cast<TEXTURE_CLAMP_MODE>(caps.texClampT), "p1", "y");
+				shaderBuilder << "	highp vec2 uv0 = (p0 + 0.5) * g_texelSize;" << std::endl;
+				shaderBuilder << "	highp vec2 uv1 = (p1 + 0.5) * g_texelSize;" << std::endl;
+				shaderBuilder << "	int tlIdx = clamp(int(texture(g_texture, vec2(uv0.x, uv0.y)).r * 255.0 + 0.5), 0, " << maxPalIdx << ");" << std::endl;
+				shaderBuilder << "	int trIdx = clamp(int(texture(g_texture, vec2(uv1.x, uv0.y)).r * 255.0 + 0.5), 0, " << maxPalIdx << ");" << std::endl;
+				shaderBuilder << "	int blIdx = clamp(int(texture(g_texture, vec2(uv0.x, uv1.y)).r * 255.0 + 0.5), 0, " << maxPalIdx << ");" << std::endl;
+				shaderBuilder << "	int brIdx = clamp(int(texture(g_texture, vec2(uv1.x, uv1.y)).r * 255.0 + 0.5), 0, " << maxPalIdx << ");" << std::endl;
+				shaderBuilder << "	vec4 tl = expandAlpha(texelFetch(g_palette, ivec2(tlIdx, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 tr = expandAlpha(texelFetch(g_palette, ivec2(trIdx, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 bl = expandAlpha(texelFetch(g_palette, ivec2(blIdx, 0), 0));" << std::endl;
+				shaderBuilder << "	vec4 br = expandAlpha(texelFetch(g_palette, ivec2(brIdx, 0), 0));" << std::endl;
 			}
 
-			shaderBuilder << "	highp vec2 f = fract(texCoord.st * g_textureSize);" << std::endl;
 			shaderBuilder << "	vec4 tA = mix(tl, tr, f.x);" << std::endl;
 			shaderBuilder << "	vec4 tB = mix(bl, br, f.x);" << std::endl;
 			shaderBuilder << "	textureColor = mix(tA, tB, f.y);" << std::endl;
@@ -387,7 +432,7 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
 	shaderBuilder << "	float finalAlpha = textureColor.a;" << std::endl;
 	shaderBuilder << "	blendColor.a = clamp(textureColor.a * 2.0, 0.0, 1.0);" << std::endl;
 #else
-	if(useFramebufferFetch)
+	if(m_hasFramebufferFetchExtension)
 	{
 		shaderBuilder << "	float finalAlpha = textureColor.a;" << std::endl;
 	}
@@ -432,31 +477,36 @@ Framework::OpenGl::CShader CGSH_OpenGL::GenerateFragmentShader(const SHADERCAPS&
 
 	if(useFramebufferFetchDepth)
 	{
-		shaderBuilder << "	if(outputDepth)" << std::endl;
-		shaderBuilder << "	{" << std::endl;
-		shaderBuilder << "		gl_FragDepth = v_depth;" << std::endl;
-		shaderBuilder << "	}" << std::endl;
-		shaderBuilder << "	else" << std::endl;
-		shaderBuilder << "	{" << std::endl;
-		shaderBuilder << "		highp float dstDepth = gl_LastFragDepthARM;" << std::endl;
 		if(caps.alphaTestDepthTest_DepthFetch)
 		{
+			shaderBuilder << "	highp float dstDepth = gl_LastFragDepthARM;" << std::endl;
 			if(caps.alphaTestDepthTestEqual_DepthFetch)
 			{
-				shaderBuilder << "		if(!(v_depth >= dstDepth)) discard;" << std::endl;
+				shaderBuilder << "	if(!(v_depth >= dstDepth)) discard;" << std::endl;
 			}
 			else
 			{
-				shaderBuilder << "		if(!(v_depth > dstDepth)) discard;" << std::endl;
+				shaderBuilder << "	if(!(v_depth > dstDepth)) discard;" << std::endl;
 			}
+			shaderBuilder << "	gl_FragDepth = outputDepth ? v_depth : dstDepth;" << std::endl;
 		}
-		shaderBuilder << "		gl_FragDepth = dstDepth;" << std::endl;
-		shaderBuilder << "	}" << std::endl;
+		else
+		{
+			shaderBuilder << "	if(outputDepth)" << std::endl;
+			shaderBuilder << "	{" << std::endl;
+			shaderBuilder << "		gl_FragDepth = v_depth;" << std::endl;
+			shaderBuilder << "	}" << std::endl;
+			shaderBuilder << "	else" << std::endl;
+			shaderBuilder << "	{" << std::endl;
+			shaderBuilder << "		gl_FragDepth = gl_LastFragDepthARM;" << std::endl;
+			shaderBuilder << "	}" << std::endl;
+		}
 	}
-	else
+	else if(!useVertexDepth)
 	{
 		shaderBuilder << "	gl_FragDepth = v_depth;" << std::endl;
 	}
+	// When useVertexDepth is true (GL_ZERO_TO_ONE clip control), depth is written via gl_Position.z so Early-Z / LRZ / FPK stays enabled.
 
 	// ----------------------
 
@@ -680,9 +730,85 @@ Framework::OpenGl::ProgramPtr CGSH_OpenGL::GeneratePresentProgram()
 		shaderBuilder << "in vec2 v_texCoord;" << std::endl;
 		shaderBuilder << "out vec4 fragColor;" << std::endl;
 		shaderBuilder << "uniform sampler2D g_texture;" << std::endl;
+		shaderBuilder << "uniform int g_postProcessMode;" << std::endl;
+		shaderBuilder << "uniform vec2 g_texSize;" << std::endl;
+		shaderBuilder << "uniform vec2 g_vpSize;" << std::endl;
+		shaderBuilder << "uniform vec2 g_uvMax;" << std::endl;
+		shaderBuilder << "vec4 sampleClamped(vec2 uv, vec2 uvMin, vec2 uvMax)" << std::endl;
+		shaderBuilder << "{" << std::endl;
+		shaderBuilder << "	return texture(g_texture, clamp(uv, uvMin, uvMax));" << std::endl;
+		shaderBuilder << "}" << std::endl;
+		shaderBuilder << "float calcLuma(vec3 c)" << std::endl;
+		shaderBuilder << "{" << std::endl;
+		shaderBuilder << "	return dot(c, vec3(0.299, 0.587, 0.114));" << std::endl;
+		shaderBuilder << "}" << std::endl;
 		shaderBuilder << "void main()" << std::endl;
 		shaderBuilder << "{" << std::endl;
-		shaderBuilder << "	fragColor = texture(g_texture, v_texCoord);" << std::endl;
+		shaderBuilder << "	vec2 invTex = 1.0 / max(g_texSize, vec2(1.0));" << std::endl;
+		shaderBuilder << "	vec2 uvMin = 0.5 * invTex;" << std::endl;
+		shaderBuilder << "	vec2 uvMax = max(g_uvMax - 0.5 * invTex, uvMin);" << std::endl;
+		shaderBuilder << "	if(g_postProcessMode == 2)" << std::endl;
+		shaderBuilder << "	{" << std::endl;
+		shaderBuilder << "		// Sharp Bilinear" << std::endl;
+		shaderBuilder << "		vec2 p = v_texCoord * g_texSize - 0.5;" << std::endl;
+		shaderBuilder << "		vec2 p0 = floor(p);" << std::endl;
+		shaderBuilder << "		vec2 f = p - p0;" << std::endl;
+		shaderBuilder << "		vec2 dispSize = max(g_texSize * g_uvMax, vec2(1.0));" << std::endl;
+		shaderBuilder << "		vec2 scale = max(g_vpSize / dispSize, vec2(1.0));" << std::endl;
+		shaderBuilder << "		vec2 fSharp = clamp((f - 0.5) * scale + 0.5, 0.0, 1.0);" << std::endl;
+		shaderBuilder << "		vec2 uvSharp = (p0 + fSharp + 0.5) * invTex;" << std::endl;
+		shaderBuilder << "		fragColor = sampleClamped(uvSharp, uvMin, uvMax);" << std::endl;
+		shaderBuilder << "	}" << std::endl;
+		shaderBuilder << "	else if(g_postProcessMode == 3)" << std::endl;
+		shaderBuilder << "	{" << std::endl;
+		shaderBuilder << "		// AMD FidelityFX CAS (5-tap cross)" << std::endl;
+		shaderBuilder << "		vec4 c = sampleClamped(v_texCoord, uvMin, uvMax);" << std::endl;
+		shaderBuilder << "		vec3 n = sampleClamped(v_texCoord + vec2(0.0, -invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 s = sampleClamped(v_texCoord + vec2(0.0,  invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 w = sampleClamped(v_texCoord + vec2(-invTex.x, 0.0), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 e = sampleClamped(v_texCoord + vec2( invTex.x, 0.0), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 mn = min(c.rgb, min(min(n, s), min(w, e)));" << std::endl;
+		shaderBuilder << "		vec3 mx = max(c.rgb, max(max(n, s), max(w, e)));" << std::endl;
+		shaderBuilder << "		vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));" << std::endl;
+		shaderBuilder << "		vec3 wt = amp * (-0.17857);" << std::endl;
+		shaderBuilder << "		vec3 res = clamp((c.rgb + (n + s + w + e) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);" << std::endl;
+		shaderBuilder << "		fragColor = vec4(res, c.a);" << std::endl;
+		shaderBuilder << "	}" << std::endl;
+		shaderBuilder << "	else if(g_postProcessMode == 4)" << std::endl;
+		shaderBuilder << "	{" << std::endl;
+		shaderBuilder << "		// Fast luminance edge-directed FXAA" << std::endl;
+		shaderBuilder << "		vec4 rgbM  = sampleClamped(v_texCoord, uvMin, uvMax);" << std::endl;
+		shaderBuilder << "		vec3 rgbNW = sampleClamped(v_texCoord + vec2(-invTex.x, -invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 rgbNE = sampleClamped(v_texCoord + vec2( invTex.x, -invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 rgbSW = sampleClamped(v_texCoord + vec2(-invTex.x,  invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		vec3 rgbSE = sampleClamped(v_texCoord + vec2( invTex.x,  invTex.y), uvMin, uvMax).rgb;" << std::endl;
+		shaderBuilder << "		float lumaM  = calcLuma(rgbM.rgb);" << std::endl;
+		shaderBuilder << "		float lumaNW = calcLuma(rgbNW);" << std::endl;
+		shaderBuilder << "		float lumaNE = calcLuma(rgbNE);" << std::endl;
+		shaderBuilder << "		float lumaSW = calcLuma(rgbSW);" << std::endl;
+		shaderBuilder << "		float lumaSE = calcLuma(rgbSE);" << std::endl;
+		shaderBuilder << "		float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));" << std::endl;
+		shaderBuilder << "		float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));" << std::endl;
+		shaderBuilder << "		vec2 dir;" << std::endl;
+		shaderBuilder << "		dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));" << std::endl;
+		shaderBuilder << "		dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));" << std::endl;
+		shaderBuilder << "		float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * 0.03125, 0.0078125);" << std::endl;
+		shaderBuilder << "		float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);" << std::endl;
+		shaderBuilder << "		dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * invTex;" << std::endl;
+		shaderBuilder << "		vec3 rgbA = 0.5 * (" << std::endl;
+		shaderBuilder << "			sampleClamped(v_texCoord + dir * -0.1666667, uvMin, uvMax).rgb +" << std::endl;
+		shaderBuilder << "			sampleClamped(v_texCoord + dir *  0.1666667, uvMin, uvMax).rgb);" << std::endl;
+		shaderBuilder << "		vec3 rgbB = rgbA * 0.5 + 0.25 * (" << std::endl;
+		shaderBuilder << "			sampleClamped(v_texCoord + dir * -0.5, uvMin, uvMax).rgb +" << std::endl;
+		shaderBuilder << "			sampleClamped(v_texCoord + dir *  0.5, uvMin, uvMax).rgb);" << std::endl;
+		shaderBuilder << "		float lumaB = calcLuma(rgbB);" << std::endl;
+		shaderBuilder << "		vec3 res = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;" << std::endl;
+		shaderBuilder << "		fragColor = vec4(res, rgbM.a);" << std::endl;
+		shaderBuilder << "	}" << std::endl;
+		shaderBuilder << "	else" << std::endl;
+		shaderBuilder << "	{" << std::endl;
+		shaderBuilder << "		fragColor = texture(g_texture, v_texCoord);" << std::endl;
+		shaderBuilder << "	}" << std::endl;
 		shaderBuilder << "}" << std::endl;
 
 		pixelShader.SetSource(shaderBuilder.str().c_str());

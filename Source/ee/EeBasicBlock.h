@@ -13,6 +13,12 @@ public:
 protected:
 	void CompileProlog(CMipsJitter*) override;
 	void CompileEpilog(CMipsJitter*, bool) override;
+	uint64 GetCacheExtraFlags() const override
+	{
+		return CBasicBlock::GetCacheExtraFlags() |
+		       (static_cast<uint64>(static_cast<uint32>(m_fpRoundingMode) & 0x7u) << 35) |
+		       (m_isIdleLoopBlock ? (1ULL << 38) : 0ULL);
+	}
 
 private:
 	bool IsCodeIdleLoopBlock() const;

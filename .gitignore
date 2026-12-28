@@ -2,11 +2,15 @@
 build
 build_android/build
 build_android/src/main/assets/GameConfig.xml
+build_android/src/main/assets/arcadedefs
+build_android/src/main/assets/lobby
+build_android/src/main/assets/backupram
 build_android/local.properties
 build_android/proguard-project.txt
 build_android/.*
 !build_android/.idea/codeStyleSettings.xml
 build_android/*.apk
+build_android/*.idsig
 build_android/Play.iml
 build_android/projectFilesBackup/
 build_cmake/build*

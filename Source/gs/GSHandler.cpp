@@ -128,7 +128,10 @@ void CGSHandler::RegisterPreferences()
 {
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_PRESENTATION_MODE, CGSHandler::PRESENTATION_MODE_FIT);
 	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_CGSHANDLER_GS_RAM_READS_ENABLED, true);
-	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN, false);
+	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN, true);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE, CGSHandler::VULKAN_PRESENT_MODE_MAILBOX);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE, CGSHandler::POSTPROCESS_BILINEAR);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_RESOLUTION_FACTOR, 1);
 }
 
 void CGSHandler::NotifyPreferencesChanged()
@@ -179,6 +182,7 @@ void CGSHandler::ResetBase()
 	m_writeBufferSubmitIndex = 0;
 	m_writeBufferIndex = 0;
 	m_currentWriteBuffer = m_writeBuffers[m_writeBufferIndex];
+	m_widescreenOverride.store(-1, std::memory_order_relaxed);
 }
 
 void CGSHandler::ResetImpl()
@@ -194,11 +198,18 @@ void CGSHandler::SetPresentationParams(const PRESENTATION_PARAMS& presentationPa
 	m_presentationParams = presentationParams;
 }
 
+void CGSHandler::SetWidescreenOverride(int overrideMode)
+{
+	m_widescreenOverride.store(overrideMode, std::memory_order_relaxed);
+}
+
 CGSHandler::PRESENTATION_VIEWPORT CGSHandler::GetPresentationViewport() const
 {
 	PRESENTATION_VIEWPORT viewport;
 	auto sourceSize = std::make_pair(GetCrtWidth(), GetCrtHeight());
-	if(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN))
+	int wsOverride = m_widescreenOverride.load(std::memory_order_relaxed);
+	bool useWidescreen = (wsOverride >= 0) ? (wsOverride != 0) : CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN);
+	if(useWidescreen)
 	{
 		sourceSize = std::make_pair(1920, 1080);
 	}
@@ -405,6 +416,13 @@ void CGSHandler::SetVBlank()
 		Flip();
 	}
 
+	std::lock_guard registerMutexLock(m_registerMutex);
+	m_nCSR |= CSR_VSYNC_INT;
+	NotifyEvent(CSR_VSYNC_INT);
+}
+
+void CGSHandler::SetVBlankNoFlip()
+{
 	std::lock_guard registerMutexLock(m_registerMutex);
 	m_nCSR |= CSR_VSYNC_INT;
 	NotifyEvent(CSR_VSYNC_INT);
@@ -679,6 +697,7 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
 		{
 		case GS_REG_SIGNAL:
 		{
+			std::lock_guard registerMutexLock(m_registerMutex);
 			auto signal = make_convertible<SIGNAL>(write.second);
 			auto siglblid = make_convertible<SIGLBLID>(m_nSIGLBLID);
 			siglblid.sigid &= ~signal.idmsk;
@@ -690,11 +709,15 @@ void CGSHandler::ProcessWriteBuffer(const CGsPacketMetadata* metadata)
 		}
 		break;
 		case GS_REG_FINISH:
+		{
+			std::lock_guard registerMutexLock(m_registerMutex);
 			m_nCSR |= CSR_FINISH_EVENT;
 			NotifyEvent(CSR_FINISH_EVENT);
-			break;
+		}
+		break;
 		case GS_REG_LABEL:
 		{
+			std::lock_guard registerMutexLock(m_registerMutex);
 			auto label = make_convertible<LABEL>(write.second);
 			auto siglblid = make_convertible<SIGLBLID>(m_nSIGLBLID);
 			siglblid.lblid &= ~label.idmsk;

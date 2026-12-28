@@ -18,9 +18,11 @@
 #define INTERRUPTS_ENABLED_MASK (CMIPS::STATUS_IE | CMIPS::STATUS_EIE)
 
 class CIopBios;
+struct CPlayExtensionAccess;
 
 class CPS2OS : public CBiosDebugInfoProvider
 {
+	friend struct CPlayExtensionAccess;
 public:
 	typedef std::vector<std::string> ArgumentList;
 

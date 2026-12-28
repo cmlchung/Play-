@@ -32,6 +32,24 @@ void InputEventSelectionDialog::Setup(const char* text, CInputBindingManager* in
 	m_inputManager = inputManager;
 	m_padIndex = padIndex;
 	m_button = button;
+	m_isCombo = false;
+	m_comboIndex = 0;
+	m_buttonName = QString::fromUtf8(text);
+	m_qtKeyInputProvider = qtKeyInputProvider;
+	m_qtMouseInputProvider = qtMouseInputProvider;
+	ui->bindinglabel->setText(m_bindingText.arg(m_buttonName));
+
+	m_providersOverrideConnection = m_inputManager->OverrideInputEventHandler([this](auto target, auto value) { this->onInputEvent(target, value); });
+	connect(this, SIGNAL(countdownComplete()), this, SLOT(confirmBinding()));
+}
+
+void InputEventSelectionDialog::SetupCombo(const char* text, CInputBindingManager* inputManager, CInputProviderQtKey* qtKeyInputProvider, CInputProviderQtMouse* qtMouseInputProvider, uint32 padIndex, uint32 comboIndex)
+{
+	m_inputManager = inputManager;
+	m_padIndex = padIndex;
+	m_button = PS2::CControllerInfo::MAX_BUTTONS;
+	m_isCombo = true;
+	m_comboIndex = comboIndex;
 	m_buttonName = QString::fromUtf8(text);
 	m_qtKeyInputProvider = qtKeyInputProvider;
 	m_qtMouseInputProvider = qtMouseInputProvider;
@@ -87,7 +105,7 @@ void InputEventSelectionDialog::onInputEvent(const BINDINGTARGET& target, uint32
 	{
 	case STATE::WAITING:
 		//Check if we've pressed something
-		if(PS2::CControllerInfo::IsAxis(m_button))
+		if(!m_isCombo && PS2::CControllerInfo::IsAxis(m_button))
 		{
 			switch(target.keyType)
 			{
@@ -231,11 +249,25 @@ void InputEventSelectionDialog::confirmBinding()
 	switch(m_bindingType)
 	{
 	case CInputBindingManager::BINDING_SIMPLE:
-		m_inputManager->SetSimpleBinding(m_padIndex, m_button, m_selectedTarget);
+		if(m_isCombo)
+		{
+			m_inputManager->SetComboSimpleBinding(m_padIndex, m_comboIndex, m_selectedTarget);
+		}
+		else
+		{
+			m_inputManager->SetSimpleBinding(m_padIndex, m_button, m_selectedTarget);
+		}
 		accept();
 		break;
 	case CInputBindingManager::BINDING_POVHAT:
-		m_inputManager->SetPovHatBinding(m_padIndex, m_button, m_selectedTarget, m_bindingValue);
+		if(m_isCombo)
+		{
+			m_inputManager->SetComboPovHatBinding(m_padIndex, m_comboIndex, m_selectedTarget, m_bindingValue);
+		}
+		else
+		{
+			m_inputManager->SetPovHatBinding(m_padIndex, m_button, m_selectedTarget, m_bindingValue);
+		}
 		accept();
 		break;
 	case CInputBindingManager::BINDING_SIMULATEDAXIS:

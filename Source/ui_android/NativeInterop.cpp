@@ -23,6 +23,7 @@
 #include "GSH_OpenGLAndroid.h"
 #include "GSH_VulkanAndroid.h"
 #include "SH_OpenSL.h"
+#include "ui_shared/ArcadeUtils.h"
 #include "ui_shared/StatsManager.h"
 #include "com_virtualapplications_play_Bootable.h"
 #include "http/java_io_InputStream.h"
@@ -60,9 +61,9 @@ static void ResetVirtualMachine()
 	assert(g_virtualMachine != nullptr);
 	g_virtualMachine->Pause();
 	g_virtualMachine->Reset();
-	g_virtualMachine->ReloadSpuBlockCount();
 	g_virtualMachine->ReloadFrameRateLimit();
 	SetupSoundHandler();
+	g_virtualMachine->ReloadAudioSettings();
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* aReserved)
@@ -203,6 +204,23 @@ extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_NativeIntero
 	}
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_NativeInterop_bootArcadeMachine(JNIEnv* env, jobject obj, jstring selectedFilePath)
+{
+	assert(g_virtualMachine != nullptr);
+	try
+	{
+		ArcadeUtils::BootArcadeMachine(g_virtualMachine, GetStringFromJstring(env, selectedFilePath));
+		g_virtualMachine->ReloadFrameRateLimit();
+		SetupSoundHandler();
+		g_virtualMachine->ReloadAudioSettings();
+	}
+	catch(const std::exception& exception)
+	{
+		jclass exceptionClass = env->FindClass("java/lang/Exception");
+		env->ThrowNew(exceptionClass, exception.what());
+	}
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_NativeInterop_setupGsHandler(JNIEnv* env, jobject obj, jobject surface)
 {
 	auto nativeWindow = ANativeWindow_fromSurface(env, surface);
@@ -237,11 +255,55 @@ extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_NativeIntero
 extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_NativeInterop_notifyPreferencesChanged(JNIEnv* env, jobject obj)
 {
 	SetupSoundHandler();
-	g_virtualMachine->ReloadSpuBlockCount();
+	g_virtualMachine->ReloadAudioSettings();
 	g_virtualMachine->ReloadFrameRateLimit();
 	auto gsHandler = g_virtualMachine->GetGSHandler();
 	if(gsHandler != nullptr)
 	{
 		gsHandler->NotifyPreferencesChanged();
 	}
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_NativeInterop_getPlayVersion(JNIEnv* env, jclass clazz)
+{
+	return env->NewStringUTF(PLAY_VERSION);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_NativeInterop_getBaseDataPath(JNIEnv* env, jclass clazz)
+{
+	auto basePath = CAppConfig::GetInstance().GetBasePath().string();
+	return env->NewStringUTF(basePath.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_NativeInterop_getSpectateOverlayInfo(JNIEnv* env, jclass clazz)
+{
+	if(!g_virtualMachine)
+	{
+		return env->NewStringUTF("");
+	}
+	auto st = g_virtualMachine->GetPlayExtension().GetOverlayState();
+	if(!st.visible)
+	{
+		return env->NewStringUTF("");
+	}
+	auto sanitize = [](std::string s) {
+		for(char& c : s)
+		{
+			if(c == '\n' || c == '\r') c = ' ';
+		}
+		return s;
+	};
+	const uint32 replayPacked = (st.replaySpeedPercent & 0xFFu) |
+	                            (st.replayPaused ? 0x100u : 0u) |
+	                            (st.replayEnded ? 0x200u : 0u);
+	std::string out = std::to_string(static_cast<int>(st.mode)) + "\n" +
+	                  sanitize(st.viewing) + "\n" +
+	                  sanitize(st.teamBlue) + "\n" +
+	                  sanitize(st.teamRed) + "\n" +
+	                  sanitize(st.nextUp) + "\n" +
+	                  sanitize(st.stallActive ? st.stallText : std::string()) + "\n" +
+	                  std::to_string(st.pingMs) + "\n" +
+	                  std::to_string(replayPacked) + "\n" +
+	                  std::to_string(st.viewedInputMask);
+	return env->NewStringUTF(out.c_str());
 }

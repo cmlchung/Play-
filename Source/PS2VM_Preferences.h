@@ -11,9 +11,27 @@
 
 #define PREF_PS2_ARCADE_IO_SERVER_ENABLED ("ps2.arcade.ioserver.enabled")
 #define PREF_PS2_ARCADE_IO_SERVER_PORT ("ps2.arcade.ioserver.port")
+#define PREF_PS2_ARCADE_ETHERNET_TARGET ("ps2.arcade.ethernet.target")
+#define PREF_PS2_ARCADE_ETHERNET_PORT ("ps2.arcade.ethernet.port")
+#define PREF_PS2_ARCADE_ETHERNET_STANDBY ("ps2.arcade.ethernet.standby")
+#define PREF_PS2_ARCADE_LOBBY_CTRL_PORT ("ps2.arcade.lobby.ctrlport")
+#define PREF_PS2_ARCADE_LOBBY_CTRL_TOKEN ("ps2.arcade.lobby.ctrltoken")
+#define PREF_PS2_ARCADE_LOBBY_NAMES ("ps2.arcade.lobby.names")
+#define PREF_PS2_ARCADE_LOCKSTEP_DELAY ("ps2.arcade.lockstep.delay")
+#define PREF_PS2_ARCADE_LOCKSTEP_STEPS ("ps2.arcade.lockstep.steps")
+#define PREF_PS2_ARCADE_ROLLBACK_FRAMES ("ps2.arcade.rollback.frames")
+#define PREF_PS2_ARCADE_REPLAY_SAVE ("ps2.arcade.replay.save")
+#define PREF_PS2_ARCADE_REPLAY_MAX ("ps2.arcade.replay.max")
+#define PREF_PS2_ARCADE_REPLAY_GAME ("ps2.arcade.replay.game")
+#define PREF_PS2_ARCADE_REPLAY_ROMHASH ("ps2.arcade.replay.romhash")
+#define PREF_PS2_ARCADE_REPLAY_PLAY_PATH ("ps2.arcade.replay.playpath")
 
 #define PREF_PS2_LIMIT_FRAMERATE ("ps2.limitframerate")
 
 #define PREF_AUDIO_SPUBLOCKCOUNT ("audio.spublockcount")
+#define PREF_AUDIO_VOLUME ("audio.volume")
+#define PREF_AUDIO_LATENCY ("audio.latency")
+#define PREF_AUDIO_OUTPUT_DEVICE ("audio.outputdevice")
+#define PREF_AUDIO_MUTEWHENFOCUSLOST ("audio.mutewhenfocuslost")
 
 #define PREF_SYSTEM_LANGUAGE ("system.language")

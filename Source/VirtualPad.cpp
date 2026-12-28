@@ -18,22 +18,26 @@ CVirtualPad::ItemArray CVirtualPad::GetItems(float screenWidth, float screenHeig
 	float lrButtonWidth = 128.0f / uiScale;
 	float lrButtonHeight = 64.0f / uiScale;
 	float lr3ButtonSize = 64.0f / uiScale;
-	float dpadButtonSize = 32.0f / uiScale;
 	float margin = 32.0f / uiScale;
 	float padButtonSize = 64.0f / uiScale;
+	float dpadUnitSize = padButtonSize * 1.25f;
+	float dpadButtonSize = dpadUnitSize * 0.5f;
+	float faceButtonSize = padButtonSize * 1.70f;
+	float faceStep = faceButtonSize * 0.85f;
+	float actionClusterSize = faceButtonSize + (faceStep * 2.0f);
 
 	float dpadPosX = margin;
-	float dpadPosY = screenHeight - (padButtonSize * 3) - margin;
-	float actionPadPosX = screenWidth - (padButtonSize * 3) - margin;
-	float actionPadPosY = screenHeight - (padButtonSize * 3) - margin;
+	float dpadPosY = screenHeight - (dpadUnitSize * 3) - margin;
+	float actionPadPosX = screenWidth - actionClusterSize - margin;
+	float actionPadPosY = screenHeight - actionClusterSize - margin;
 	float startSelPadPosX = (screenWidth - (padButtonSize * 3)) / 2;
 	float startSelPadPosY = screenHeight - padButtonSize - margin;
 	float leftButtonsPosX = margin;
 	float leftButtonsPosY = margin;
 	float rightButtonsPosX = screenWidth - (margin + lrButtonWidth);
 	float rightButtonsPosY = margin;
-	float leftAnalogStickPosX = dpadPosX + (padButtonSize * 3) + analogStickSize;
-	float rightAnalogStickPosX = actionPadPosX - (analogStickSize * 2);
+	float leftAnalogStickPosX = dpadPosX + (dpadUnitSize * 3) + (analogStickSize * 0.5f);
+	float rightAnalogStickPosX = actionPadPosX - (analogStickSize * 1.25f);
 	float analogStickPosY = screenHeight - (padButtonSize * 3) - margin;
 	float l3ButtonPosX = startSelPadPosX - (lr3ButtonSize * 2);
 	float r3ButtonPosX = startSelPadPosX + (padButtonSize * 3) + lr3ButtonSize;
@@ -73,16 +77,16 @@ CVirtualPad::ItemArray CVirtualPad::GetItems(float screenWidth, float screenHeig
 	    PS2::CControllerInfo::DPAD_RIGHT, "right"));
 
 	items.push_back(CreateButtonItem(
-	    actionPadPosX + padButtonSize * 1, actionPadPosY + padButtonSize * 0, actionPadPosX + padButtonSize * 2, actionPadPosY + padButtonSize * 1,
+	    actionPadPosX + faceStep, actionPadPosY, actionPadPosX + faceStep + faceButtonSize, actionPadPosY + faceButtonSize,
 	    PS2::CControllerInfo::TRIANGLE, "triangle"));
 	items.push_back(CreateButtonItem(
-	    actionPadPosX + padButtonSize * 1, actionPadPosY + padButtonSize * 2, actionPadPosX + padButtonSize * 2, actionPadPosY + padButtonSize * 3,
+	    actionPadPosX + faceStep, actionPadPosY + faceStep * 2, actionPadPosX + faceStep + faceButtonSize, actionPadPosY + faceStep * 2 + faceButtonSize,
 	    PS2::CControllerInfo::CROSS, "cross"));
 	items.push_back(CreateButtonItem(
-	    actionPadPosX + padButtonSize * 0, actionPadPosY + padButtonSize * 1, actionPadPosX + padButtonSize * 1, actionPadPosY + padButtonSize * 2,
+	    actionPadPosX, actionPadPosY + faceStep, actionPadPosX + faceButtonSize, actionPadPosY + faceStep + faceButtonSize,
 	    PS2::CControllerInfo::SQUARE, "square"));
 	items.push_back(CreateButtonItem(
-	    actionPadPosX + padButtonSize * 2, actionPadPosY + padButtonSize * 1, actionPadPosX + padButtonSize * 3, actionPadPosY + padButtonSize * 2,
+	    actionPadPosX + faceStep * 2, actionPadPosY + faceStep, actionPadPosX + faceStep * 2 + faceButtonSize, actionPadPosY + faceStep + faceButtonSize,
 	    PS2::CControllerInfo::CIRCLE, "circle"));
 
 	items.push_back(CreateAnalogStickItem(

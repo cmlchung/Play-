@@ -13,6 +13,8 @@ public:
 	virtual void Write(int16*, unsigned int, unsigned int) = 0;
 	virtual bool HasFreeBuffers() = 0;
 	virtual void RecycleBuffers() = 0;
+	virtual int GetPreferredSpuBlockCount() const { return 0; }
+	virtual void SetLatencyPreset(int /*preset*/) {}
 
 private:
 };

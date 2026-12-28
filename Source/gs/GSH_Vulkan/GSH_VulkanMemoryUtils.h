@@ -8,20 +8,38 @@ namespace GSH_Vulkan
 	class CMemoryUtils
 	{
 	public:
+		static constexpr int32 Log2Pow2(uint32 v)
+		{
+			int32 s = 0;
+			while(v > 1)
+			{
+				v >>= 1;
+				s++;
+			}
+			return s;
+		}
+
 		template <typename StorageFormat>
 		static Nuanceur::CIntRvalue GetPixelAddress(Nuanceur::CShaderBuilder& b, Nuanceur::CImageUint2DValue swizzleTable,
 		                                            Nuanceur::CIntValue bufAddress, Nuanceur::CIntValue bufWidth, Nuanceur::CInt2Value position)
 		{
-			auto pageWidth = NewInt(b, StorageFormat::PAGEWIDTH);
-			auto pageHeight = NewInt(b, StorageFormat::PAGEHEIGHT);
-			auto pageSize = NewInt(b, CGsPixelFormats::PAGESIZE);
-			auto pageNum = (position->x() / pageWidth) + ((position->y() / pageHeight) * bufWidth) / pageWidth;
-			auto pagePos = NewInt2(position->x() % pageWidth, position->y() % pageHeight);
+			constexpr int32 pageWidthShift = Log2Pow2(StorageFormat::PAGEWIDTH);
+			constexpr int32 pageHeightShift = Log2Pow2(StorageFormat::PAGEHEIGHT);
+			constexpr int32 pageSizeShift = Log2Pow2(CGsPixelFormats::PAGESIZE);
+			auto pageWidthShiftInt = NewInt(b, pageWidthShift);
+			auto pageHeightShiftInt = NewInt(b, pageHeightShift);
+			auto pageNum = (position->x() >> pageWidthShiftInt) + (((position->y() >> pageHeightShiftInt) * bufWidth) >> pageWidthShiftInt);
+			auto pagePos = NewInt2(position->x() & NewInt(b, StorageFormat::PAGEWIDTH - 1),
+			                       position->y() & NewInt(b, StorageFormat::PAGEHEIGHT - 1));
 			auto pageOffset = ToInt(Load(swizzleTable, pagePos)->x());
-			return bufAddress + (pageNum * pageSize) + pageOffset;
+			return bufAddress + (pageNum << NewInt(b, pageSizeShift)) + pageOffset;
 		}
 
 		static Nuanceur::CIntRvalue GetPixelAddress_PSMT4(Nuanceur::CShaderBuilder&, Nuanceur::CImageUint2DValue, Nuanceur::CIntValue, Nuanceur::CIntValue, Nuanceur::CInt2Value);
+
+		static Nuanceur::CIntRvalue ScaleByteAddress(Nuanceur::CShaderBuilder&, Nuanceur::CIntValue, Nuanceur::CIntValue, uint32);
+		static Nuanceur::CIntRvalue ScaleNibAddress(Nuanceur::CShaderBuilder&, Nuanceur::CIntValue, Nuanceur::CIntValue, uint32);
+		static void SplitScaledPos(Nuanceur::CShaderBuilder&, Nuanceur::CInt2Value, uint32, uint32, Nuanceur::CInt2Lvalue&, Nuanceur::CIntLvalue&);
 
 		static Nuanceur::CUintRvalue Memory_Read32(Nuanceur::CShaderBuilder&, Nuanceur::CArrayUintValue, Nuanceur::CIntValue);
 		static Nuanceur::CUintRvalue Memory_Read24(Nuanceur::CShaderBuilder&, Nuanceur::CArrayUintValue, Nuanceur::CIntValue);

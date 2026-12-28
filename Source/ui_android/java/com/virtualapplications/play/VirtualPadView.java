@@ -62,6 +62,9 @@ public class VirtualPadView extends SurfaceView
 			is.setCharacterStream(new StringReader(padItemsText));
 			Document document = db.parse(is);
 
+			RectF dpadUpRect = null, dpadDownRect = null, dpadLeftRect = null, dpadRightRect = null;
+			Bitmap dpadUpBmp = null, dpadDownBmp = null, dpadLeftBmp = null, dpadRightBmp = null;
+
 			NodeList itemNodes = document.getElementsByTagName("Item");
 			for(int i = 0; i < itemNodes.getLength(); i++)
 			{
@@ -86,10 +89,39 @@ public class VirtualPadView extends SurfaceView
 				{
 					_items.add(new VirtualPadStick(itemRect, code0, code1, bitmap));
 				}
+				else if(code0 == InputManagerConstants.BUTTON_UP)
+				{
+					dpadUpRect = itemRect;
+					dpadUpBmp = bitmap;
+				}
+				else if(code0 == InputManagerConstants.BUTTON_DOWN)
+				{
+					dpadDownRect = itemRect;
+					dpadDownBmp = bitmap;
+				}
+				else if(code0 == InputManagerConstants.BUTTON_LEFT)
+				{
+					dpadLeftRect = itemRect;
+					dpadLeftBmp = bitmap;
+				}
+				else if(code0 == InputManagerConstants.BUTTON_RIGHT)
+				{
+					dpadRightRect = itemRect;
+					dpadRightBmp = bitmap;
+				}
 				else
 				{
 					_items.add(new VirtualPadButton(itemRect, code0, bitmap, caption));
 				}
+			}
+
+			if(dpadUpRect != null && dpadDownRect != null && dpadLeftRect != null && dpadRightRect != null)
+			{
+				_items.add(new VirtualPadDpad(
+						dpadUpRect, dpadUpBmp,
+						dpadDownRect, dpadDownBmp,
+						dpadLeftRect, dpadLeftBmp,
+						dpadRightRect, dpadRightBmp));
 			}
 		}
 		catch(Exception e)
@@ -127,16 +159,28 @@ public class VirtualPadView extends SurfaceView
 			int pointerId = event.getPointerId(pointerIndex);
 			float x = event.getX(pointerIndex);
 			float y = event.getY(pointerIndex);
+			VirtualPadItem bestItem = null;
+			float bestDistSq = Float.MAX_VALUE;
 			for(VirtualPadItem item : _items)
 			{
 				RectF bounds = item.getBounds();
 				if(bounds.contains(x, y))
 				{
-					item.setPointerId(pointerId);
-					item.onPointerDown(x, y);
-					postInvalidate();
-					break;
+					float dx = x - bounds.centerX();
+					float dy = y - bounds.centerY();
+					float distSq = dx * dx + dy * dy;
+					if(distSq < bestDistSq)
+					{
+						bestDistSq = distSq;
+						bestItem = item;
+					}
 				}
+			}
+			if(bestItem != null)
+			{
+				bestItem.setPointerId(pointerId);
+				bestItem.onPointerDown(x, y);
+				postInvalidate();
 			}
 		}
 		else if(action == MotionEvent.ACTION_MOVE)
@@ -171,6 +215,18 @@ public class VirtualPadView extends SurfaceView
 					break;
 				}
 			}
+		}
+		else if(action == MotionEvent.ACTION_CANCEL)
+		{
+			for(VirtualPadItem item : _items)
+			{
+				if(item.getPointerId() != -1)
+				{
+					item.onPointerUp();
+					item.setPointerId(-1);
+				}
+			}
+			postInvalidate();
 		}
 		return true;
 	}

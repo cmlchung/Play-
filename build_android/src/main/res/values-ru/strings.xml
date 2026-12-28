@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">Выводить звук</string>
 	<string name="pref_emu_audio_enable_output_summary">Включить вывод звука</string>
 
-	<string name="pref_emu_audio_spublockcount_title">Размер буфера</string>
-
 	<string name="preferences_screen_ui">Интерфейс</string>
 
 	<string name="preferences_ui">Настройки хранилища</string>

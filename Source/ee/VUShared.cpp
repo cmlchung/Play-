@@ -254,6 +254,13 @@ void VUShared::MakeComparableFromFloat(CMipsJitter* codeGen)
 
 void VUShared::TestSZFlags(CMipsJitter* codeGen, uint8 dest, size_t regOffset, uint32 relativePipeTime, uint32 compileHints)
 {
+	bool skipMac = (compileHints & COMPILEHINT_SKIP_FMAC_UPDATE) != 0;
+	bool skipSticky = (compileHints & COMPILEHINT_SKIP_STICKY_UPDATE) != 0;
+	if(skipMac && skipSticky)
+	{
+		return;
+	}
+
 	codeGen->MD_PushRel(regOffset);
 	codeGen->MD_MakeSignZero();
 
@@ -265,8 +272,12 @@ void VUShared::TestSZFlags(CMipsJitter* codeGen, uint8 dest, size_t regOffset, u
 	}
 
 	//Update sticky flags
+	if(!skipSticky)
 	{
-		codeGen->PushTop();
+		if(!skipMac)
+		{
+			codeGen->PushTop();
+		}
 
 		//Load previous value
 		{
@@ -285,13 +296,9 @@ void VUShared::TestSZFlags(CMipsJitter* codeGen, uint8 dest, size_t regOffset, u
 		QueueInFlagPipeline(g_pipeInfoSticky, codeGen, LATENCY_MAC, relativePipeTime);
 	}
 
-	if((compileHints & COMPILEHINT_SKIP_FMAC_UPDATE) == 0)
+	if(!skipMac)
 	{
 		QueueInFlagPipeline(g_pipeInfoMac, codeGen, LATENCY_MAC, relativePipeTime);
-	}
-	else
-	{
-		codeGen->PullTop();
 	}
 }
 
@@ -831,26 +838,17 @@ void VUShared::CLIP(CMipsJitter* codeGen, uint8 nFs, uint8 nFt, uint32 relativeP
 	{
 		codeGen->MD_PushRel(offsetof(CMIPS, m_State.nCOP2[nFs]));
 
-		//Upper bound
+		//Upper & lower bounds
 		if(nFt == 0)
 		{
 			codeGen->MD_PushCstExpandS(1.0f);
-		}
-		else
-		{
-			PushBcElement(codeGen, offsetof(CMIPS, m_State.nCOP2[nFt].nV[3]));
-			codeGen->MD_AbsS();
-		}
-
-		//Lower bound
-		if(nFt == 0)
-		{
 			codeGen->MD_PushCstExpandS(-1.0f);
 		}
 		else
 		{
 			PushBcElement(codeGen, offsetof(CMIPS, m_State.nCOP2[nFt].nV[3]));
 			codeGen->MD_AbsS();
+			codeGen->PushTop();
 			codeGen->MD_NegS();
 		}
 
@@ -1018,8 +1016,8 @@ void VUShared::ITOF4(CMipsJitter* codeGen, uint8 dest, uint8 ft, uint8 fs)
 
 	codeGen->MD_PushRel(offsetof(CMIPS, m_State.nCOP2[fs]));
 	codeGen->MD_ToSingleI32();
-	codeGen->MD_PushCstExpandS(16.0f);
-	codeGen->MD_DivS();
+	codeGen->MD_PushCstExpandS(1.0f / 16.0f);
+	codeGen->MD_MulS();
 	PullVector(codeGen, dest, offsetof(CMIPS, m_State.nCOP2[ft]));
 }
 
@@ -1029,8 +1027,8 @@ void VUShared::ITOF12(CMipsJitter* codeGen, uint8 dest, uint8 ft, uint8 fs)
 
 	codeGen->MD_PushRel(offsetof(CMIPS, m_State.nCOP2[fs]));
 	codeGen->MD_ToSingleI32();
-	codeGen->MD_PushCstExpandS(4096.0f);
-	codeGen->MD_DivS();
+	codeGen->MD_PushCstExpandS(1.0f / 4096.0f);
+	codeGen->MD_MulS();
 	PullVector(codeGen, dest, offsetof(CMIPS, m_State.nCOP2[ft]));
 }
 
@@ -1040,8 +1038,8 @@ void VUShared::ITOF15(CMipsJitter* codeGen, uint8 dest, uint8 ft, uint8 fs)
 
 	codeGen->MD_PushRel(offsetof(CMIPS, m_State.nCOP2[fs]));
 	codeGen->MD_ToSingleI32();
-	codeGen->MD_PushCstExpandS(32768.0f);
-	codeGen->MD_DivS();
+	codeGen->MD_PushCstExpandS(1.0f / 32768.0f);
+	codeGen->MD_MulS();
 	PullVector(codeGen, dest, offsetof(CMIPS, m_State.nCOP2[ft]));
 }
 
@@ -1856,28 +1854,41 @@ void VUShared::CheckFlagPipeline(const FLAG_PIPEINFO& pipeInfo, CMipsJitter* cod
 {
 	//This will check every slot in the pipeline and update
 	//the flag register every time (pipeTimes[i] <= (pipeTime + relativePipeTime))
+	codeGen->PushRel(pipeInfo.index);
+	uint32 baseIndexCursor = codeGen->GetTopCursor();
+
+	codeGen->PushRel(offsetof(CMIPS, m_State.pipeTime));
+	if(relativePipeTime != 0)
+	{
+		codeGen->PushCst(relativePipeTime);
+		codeGen->Add();
+	}
+	uint32 targetTimeCursor = codeGen->GetTopCursor();
+
 	for(unsigned int i = 0; i < FLAG_PIPELINE_SLOTS; i++)
 	{
 		//Compute index into array
-		codeGen->PushRel(pipeInfo.index);
-		codeGen->PushCst(i);
-		codeGen->Add();
-		codeGen->PushCst(FLAG_PIPELINE_SLOTS - 1);
-		codeGen->And();
+		codeGen->PushCursor(baseIndexCursor);
+		if(i != 0)
+		{
+			codeGen->PushCst(i);
+			codeGen->Add();
+			codeGen->PushCst(FLAG_PIPELINE_SLOTS - 1);
+			codeGen->And();
+		}
+		uint32 slotIndexCursor = codeGen->GetTopCursor();
 
 		//Load value for true branch
 		//Loaded here to allow merging of Cmp and Select operations
 		codeGen->PushRelAddrRef(pipeInfo.valueArray);
-		codeGen->PushIdx(1);
+		codeGen->PushCursor(slotIndexCursor);
 		codeGen->LoadFromRefIdx();
 
 		codeGen->PushRelAddrRef(pipeInfo.timeArray);
-		codeGen->PushIdx(2);
+		codeGen->PushCursor(slotIndexCursor);
 		codeGen->LoadFromRefIdx();
 
-		codeGen->PushRel(offsetof(CMIPS, m_State.pipeTime));
-		codeGen->PushCst(relativePipeTime);
-		codeGen->Add();
+		codeGen->PushCursor(targetTimeCursor);
 
 		codeGen->Cmp(Jitter::CONDITION_LE);
 
@@ -1890,8 +1901,14 @@ void VUShared::CheckFlagPipeline(const FLAG_PIPEINFO& pipeInfo, CMipsJitter* cod
 		codeGen->Select();
 
 		codeGen->PullRel(pipeInfo.value);
+		assert(codeGen->GetTopCursor() == slotIndexCursor);
 		codeGen->PullTop();
 	}
+
+	assert(codeGen->GetTopCursor() == targetTimeCursor);
+	codeGen->PullTop();
+	assert(codeGen->GetTopCursor() == baseIndexCursor);
+	codeGen->PullTop();
 }
 
 void VUShared::QueueInFlagPipeline(const FLAG_PIPEINFO& pipeInfo, CMipsJitter* codeGen, uint32 latency, uint32 relativePipeTime)

@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">启用音频输出</string>
 	<string name="pref_emu_audio_enable_output_summary">启用音频输出</string>
 
-	<string name="pref_emu_audio_spublockcount_title">缓冲区大小</string>
-
 	<string name="preferences_screen_ui">界面设置</string>
 
 	<string name="preferences_ui">存储选项</string>

@@ -1,8 +1,10 @@
 #include "BasicBlock.h"
+#include "JitBlockCache.h"
 #include "MemStream.h"
 #include "offsetof_def.h"
 #include "MipsJitter.h"
 #include "Jitter_CodeGenFactory.h"
+#include "xxhash.h"
 
 #if defined(AOT_BUILD_CACHE) || defined(AOT_USE_CACHE)
 #define AOT_ENABLED
@@ -74,31 +76,184 @@ void CBasicBlock::SetAotBlockOutputStream(Framework::CStdStream* outputStream)
 
 #endif
 
-void CBasicBlock::Compile()
+bool CBasicBlock::BuildCacheKey(CJitBlockCache::CacheKey& cacheKey) const
 {
 #ifndef AOT_USE_CACHE
+	auto& diskCache = CJitBlockCache::GetInstance();
+	if(!diskCache.IsEnabled() || IsEmpty()
+#ifdef DEBUGGER_INCLUDED
+	   || HasBreakpoint()
+#endif
+	   || (m_end < m_begin) || (((m_end - m_begin) / 4) + 1 > 2048))
+	{
+		return false;
+	}
+
+	uintptr_t modBase = diskCache.GetModuleBase();
+	uint32 modSize = diskCache.GetModuleImageSize();
+	uintptr_t translatorPtr = reinterpret_cast<uintptr_t>(m_context.m_pAddrTranslator);
+	if(translatorPtr != 0 && (translatorPtr < modBase || (translatorPtr - modBase) >= modSize))
+	{
+		return false;
+	}
+
+	uint32 instCount = ((m_end - m_begin) / 4) + 1;
+	uint32 blockSizeByte = instCount * 4;
+	uint32 blockData[2048];
+	for(uint32 i = 0; i < instCount; ++i)
+	{
+		blockData[i] = m_context.m_pMemoryMap->GetInstruction(m_begin + (i * 4));
+	}
+	auto xxHash = XXH3_128bits(blockData, blockSizeByte);
+	cacheKey.hashLo = xxHash.low64;
+	cacheKey.hashHi = xxHash.high64;
+	cacheKey.blockSizeByte = blockSizeByte;
+	cacheKey.category = static_cast<uint32>(m_category);
+	cacheKey.addrTranslatorRva = translatorPtr ? static_cast<uint32>(translatorPtr - modBase) : 0;
+	cacheKey.extraFlags = GetCacheExtraFlags();
+	return true;
+#else
+	return false;
+#endif
+}
+
+bool CBasicBlock::Precompile(CJitBlockCache::PrecompiledBlock& outBlock)
+{
+#ifndef AOT_USE_CACHE
+	auto& diskCache = CJitBlockCache::GetInstance();
+	CJitBlockCache::CacheKey cacheKey{};
+	if(!BuildCacheKey(cacheKey))
+	{
+		return false;
+	}
+	if(diskCache.Contains(cacheKey))
+	{
+		return false;
+	}
+
+	std::vector<CJitBlockCache::Reloc> relocs;
+	bool allRelocsValid = true;
 
 	Framework::CMemStream stream;
 	{
-		static
-#ifdef AOT_BUILD_CACHE
-		    thread_local
-#endif
-		    CMipsJitter* jitter = nullptr;
-		if(jitter == nullptr)
+		static thread_local std::unique_ptr<CMipsJitter> jitter;
+		if(!jitter)
 		{
 			Jitter::CCodeGen* codeGen = Jitter::CreateCodeGen();
-			jitter = new CMipsJitter(codeGen);
+			jitter = std::make_unique<CMipsJitter>(codeGen);
 		}
 
-		jitter->GetCodeGen()->SetExternalSymbolReferencedHandler([&](auto symbol, auto offset, auto refType) { this->HandleExternalFunctionReference(symbol, offset, refType); });
+		auto* codeGen = jitter->GetCodeGen();
+		codeGen->SetNakedBlocks(m_useNakedBlocks);
+		const uint32 pinnedRefOffset = (m_useNakedBlocks && m_context.m_fastMemBase != nullptr)
+		                                   ? static_cast<uint32>(offsetof(CMIPS, m_fastMemBase))
+		                                   : ~0u;
+		codeGen->SetPinnedRefOffset(pinnedRefOffset);
+
+		codeGen->SetExternalSymbolReferencedHandler([&](auto symbol, auto offset, auto refType) {
+			this->HandleExternalFunctionReference(symbol, offset, refType);
+			uintptr_t base = diskCache.GetModuleBase();
+			uint32 imgSize = diskCache.GetModuleImageSize();
+			if(refType == Jitter::CCodeGen::SYMBOL_REF_TYPE::NATIVE_POINTER &&
+			   symbol >= base && (symbol - base) < imgSize)
+			{
+				relocs.push_back({offset, static_cast<uint32>(symbol - base)});
+			}
+			else
+			{
+				allRelocsValid = false;
+			}
+		});
 		jitter->SetStream(&stream);
 		jitter->Begin();
-		CompileRange(jitter);
+		CompileRange(jitter.get());
+		jitter->End();
+	}
+
+	if(!allRelocsValid || !IsCacheableAfterCompile() || stream.GetSize() == 0)
+	{
+		return false;
+	}
+
+	outBlock.key = cacheKey;
+	outBlock.code.assign(stream.GetBuffer(), stream.GetBuffer() + stream.GetSize());
+	outBlock.relocs = std::move(relocs);
+	outBlock.linkNext = m_linkBlockTrampolineOffset[LINK_SLOT_NEXT];
+	outBlock.linkBranch = m_linkBlockTrampolineOffset[LINK_SLOT_BRANCH];
+	return true;
+#else
+	return false;
+#endif
+}
+
+void CBasicBlock::Compile()
+{
+#ifndef AOT_USE_CACHE
+	auto& diskCache = CJitBlockCache::GetInstance();
+	CJitBlockCache::CacheKey cacheKey{};
+	bool canUseCache = BuildCacheKey(cacheKey);
+	if(canUseCache)
+	{
+		uint32 linkNext = INVALID_LINK_SLOT;
+		uint32 linkBranch = INVALID_LINK_SLOT;
+		if(diskCache.TryLoad(cacheKey, m_function, linkNext, linkBranch))
+		{
+			m_linkBlockTrampolineOffset[LINK_SLOT_NEXT] = linkNext;
+			m_linkBlockTrampolineOffset[LINK_SLOT_BRANCH] = linkBranch;
+			return;
+		}
+	}
+
+	std::vector<CJitBlockCache::Reloc> relocs;
+	bool allRelocsValid = true;
+
+	Framework::CMemStream stream;
+	{
+		static thread_local std::unique_ptr<CMipsJitter> jitter;
+		if(!jitter)
+		{
+			Jitter::CCodeGen* codeGen = Jitter::CreateCodeGen();
+			jitter = std::make_unique<CMipsJitter>(codeGen);
+		}
+
+		auto* codeGen = jitter->GetCodeGen();
+		codeGen->SetNakedBlocks(m_useNakedBlocks);
+		const uint32 pinnedRefOffset = (m_useNakedBlocks && m_context.m_fastMemBase != nullptr)
+		                                   ? static_cast<uint32>(offsetof(CMIPS, m_fastMemBase))
+		                                   : ~0u;
+		codeGen->SetPinnedRefOffset(pinnedRefOffset);
+
+		codeGen->SetExternalSymbolReferencedHandler([&](auto symbol, auto offset, auto refType) {
+			this->HandleExternalFunctionReference(symbol, offset, refType);
+			if(canUseCache)
+			{
+				uintptr_t base = diskCache.GetModuleBase();
+				uint32 imgSize = diskCache.GetModuleImageSize();
+				if(refType == Jitter::CCodeGen::SYMBOL_REF_TYPE::NATIVE_POINTER &&
+				   symbol >= base && (symbol - base) < imgSize)
+				{
+					relocs.push_back({offset, static_cast<uint32>(symbol - base)});
+				}
+				else
+				{
+					allRelocsValid = false;
+				}
+			}
+		});
+		jitter->SetStream(&stream);
+		jitter->Begin();
+		CompileRange(jitter.get());
 		jitter->End();
 	}
 
 	m_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());
+
+	if(canUseCache && allRelocsValid && IsCacheableAfterCompile())
+	{
+		diskCache.Store(cacheKey, stream.GetBuffer(), stream.GetSize(), relocs,
+		                m_linkBlockTrampolineOffset[LINK_SLOT_NEXT],
+		                m_linkBlockTrampolineOffset[LINK_SLOT_BRANCH]);
+	}
 
 #ifdef VTUNE_ENABLED
 	if(iJIT_IsProfilingActive() == iJIT_SAMPLING_ON)
@@ -191,6 +346,39 @@ void CBasicBlock::AddBlockCompileHints(uint32 compileHints)
 	m_blockCompileHints |= compileHints;
 }
 
+bool CBasicBlock::ComputeLoopsOnItself() const
+{
+	if(IsEmpty() || m_begin == m_end)
+	{
+		return false;
+	}
+	uint32 branchInstAddr = m_end - 4;
+	uint32 inst = m_context.m_pMemoryMap->GetInstruction(branchInstAddr);
+	if(m_context.m_pArch->IsInstructionBranch(&m_context, branchInstAddr, inst) != MIPS_BRANCH_NORMAL)
+	{
+		return false;
+	}
+	uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, branchInstAddr, inst);
+	if(target == MIPS_INVALID_PC)
+	{
+		return false;
+	}
+	return target == m_begin;
+}
+
+uint64 CBasicBlock::GetCacheExtraFlags() const
+{
+	uint64 flags = static_cast<uint64>(m_blockCompileHints);
+	if(m_context.m_pageLookup != nullptr) flags |= (1ULL << 32);
+	if(m_context.m_TLBExceptionChecker != nullptr) flags |= (1ULL << 33);
+	if(ComputeLoopsOnItself()) flags |= (1ULL << 34);
+	if(m_context.m_fastMemBase != nullptr) flags |= (1ULL << 39);
+	if(m_useNakedBlocks) flags |= (1ULL << 40);
+	if(m_useNakedBlocks && m_context.m_fastMemBase != nullptr) flags |= (1ULL << 41);
+	if(m_useLeanEpilog) flags |= (1ULL << 42);
+	return flags;
+}
+
 void CBasicBlock::CompileRange(CMipsJitter* jitter)
 {
 	if(IsEmpty())
@@ -199,24 +387,7 @@ void CBasicBlock::CompileRange(CMipsJitter* jitter)
 		return;
 	}
 
-	bool loopsOnItself = [&]() {
-		if(m_begin == m_end)
-		{
-			return false;
-		}
-		uint32 branchInstAddr = m_end - 4;
-		uint32 inst = m_context.m_pMemoryMap->GetInstruction(branchInstAddr);
-		if(m_context.m_pArch->IsInstructionBranch(&m_context, branchInstAddr, inst) != MIPS_BRANCH_NORMAL)
-		{
-			return false;
-		}
-		uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, branchInstAddr, inst);
-		if(target == MIPS_INVALID_PC)
-		{
-			return false;
-		}
-		return target == m_begin;
-	}();
+	bool loopsOnItself = ComputeLoopsOnItself();
 
 	m_context.m_pArch->SetCompileHints(m_blockCompileHints);
 
@@ -255,30 +426,81 @@ void CBasicBlock::CompileProlog(CMipsJitter* jitter)
 #endif
 }
 
+CBasicBlock::EPILOG_BRANCH_TYPE CBasicBlock::ComputeEpilogBranchType() const
+{
+	if(IsEmpty() || (m_category != BLOCK_CATEGORY_PS2_EE && m_category != BLOCK_CATEGORY_PS2_IOP))
+	{
+		return EPILOG_BRANCH_TYPE::CONDITIONAL;
+	}
+
+	bool hasDirect = false;
+	bool hasIndirect = false;
+
+	for(uint32 addr = m_begin; addr <= m_end; addr += 4)
+	{
+		uint32 inst = m_context.m_pMemoryMap->GetInstruction(addr);
+		auto bt = m_context.m_pArch->IsInstructionBranch(&m_context, addr, inst);
+		if(bt == MIPS_BRANCH_NONE) continue;
+
+		uint32 op = (inst >> 26) & 0x3Fu;
+		uint32 rs = (inst >> 21) & 0x1Fu;
+		uint32 rt = (inst >> 16) & 0x1Fu;
+		uint32 fn = inst & 0x3Fu;
+
+		if(op == 0x02u || op == 0x03u ||                                 // J, JAL
+		   ((op == 0x04u || op == 0x14u) && rs == rt) ||                 // BEQ/BEQL rX, rX
+		   (op == 0x06u && rs == 0u) ||                                  // BLEZ r0
+		   (op == 0x01u && rs == 0u && (rt == 0x01u || rt == 0x11u)))    // BGEZ/BGEZAL r0
+		{
+			hasDirect = true;
+		}
+		else if((op == 0x00u && (fn == 0x08u || fn == 0x09u)) ||         // JR, JALR
+		        (inst == 0x42000018u))                                   // ERET
+		{
+			hasIndirect = true;
+		}
+		else if(bt == MIPS_BRANCH_NODELAY)
+		{
+			// SYSCALL, BREAK, IOP dynamic-link ADDIU r0, r0, imm: does not write nDelayedJumpAddr
+			continue;
+		}
+		else
+		{
+			return EPILOG_BRANCH_TYPE::CONDITIONAL;
+		}
+	}
+
+	if(hasDirect && hasIndirect) return EPILOG_BRANCH_TYPE::CONDITIONAL;
+	if(hasDirect) return EPILOG_BRANCH_TYPE::ALWAYS_DIRECT;
+	if(hasIndirect) return EPILOG_BRANCH_TYPE::ALWAYS_INDIRECT;
+	return EPILOG_BRANCH_TYPE::NONE;
+}
+
 void CBasicBlock::CompileEpilog(CMipsJitter* jitter, bool loopsOnItself)
 {
-	//Update cycle quota
-	jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
-	jitter->PushCst(((m_end - m_begin) / 4) + 1);
-	jitter->Sub();
-	jitter->PullRel(offsetof(CMIPS, m_State.cycleQuota));
+	const uint32 instCount = ((m_end - m_begin) / 4) + 1;
 
-	jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
-	jitter->PushCst(0);
-	jitter->BeginIf(Jitter::CONDITION_LE);
+	if(!m_useLeanEpilog)
 	{
-		jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
-		jitter->PushCst(MIPS_EXCEPTION_STATUS_QUOTADONE);
-		jitter->Or();
-		jitter->PullRel(offsetof(CMIPS, m_State.nHasException));
+		//Update cycle quota
+		jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
+		jitter->PushCst(instCount);
+		jitter->Sub();
+		jitter->PullRel(offsetof(CMIPS, m_State.cycleQuota));
+
+		jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
+		jitter->PushCst(0);
+		jitter->BeginIf(Jitter::CONDITION_LE);
+		{
+			jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
+			jitter->PushCst(MIPS_EXCEPTION_STATUS_QUOTADONE);
+			jitter->Or();
+			jitter->PullRel(offsetof(CMIPS, m_State.nHasException));
+		}
+		jitter->EndIf();
 	}
-	jitter->EndIf();
 
-	//We probably don't need to pay for this since we know in advance if there's a branch
-	jitter->PushCst(MIPS_INVALID_PC);
-	jitter->PushRel(offsetof(CMIPS, m_State.nDelayedJumpAddr));
-	jitter->BeginIf(Jitter::CONDITION_NE);
-	{
+	const auto emitBranchPath = [&](bool allowBranchLink) {
 		jitter->PushRel(offsetof(CMIPS, m_State.nDelayedJumpAddr));
 		jitter->PullRel(offsetof(CMIPS, m_State.nPC));
 
@@ -287,45 +509,124 @@ void CBasicBlock::CompileEpilog(CMipsJitter* jitter, bool loopsOnItself)
 
 		if(loopsOnItself)
 		{
-			jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
-			jitter->PushCst(0);
-			jitter->BeginIf(Jitter::CONDITION_EQ);
+			if(m_useLeanEpilog)
 			{
-				jitter->Goto(jitter->GetFirstBlockLabel());
+				jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
+				jitter->PushCst(instCount);
+				jitter->Sub();
+				jitter->PullRel(offsetof(CMIPS, m_State.cycleQuota));
+
+				jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
+				jitter->PushCst(0);
+				jitter->BeginIf(Jitter::CONDITION_GT);
+				{
+					jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
+					jitter->PushCst(0);
+					jitter->BeginIf(Jitter::CONDITION_EQ);
+					{
+						jitter->Goto(jitter->GetFirstBlockLabel());
+					}
+					jitter->EndIf();
+				}
+				jitter->EndIf();
 			}
-			jitter->EndIf();
+			else
+			{
+				jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
+				jitter->PushCst(0);
+				jitter->BeginIf(Jitter::CONDITION_EQ);
+				{
+					jitter->Goto(jitter->GetFirstBlockLabel());
+				}
+				jitter->EndIf();
+			}
 		}
-		else
+		else if(allowBranchLink)
 		{
 #if !defined(AOT_BUILD_CACHE) && !defined(__EMSCRIPTEN__)
-			jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
-			jitter->PushCst(0);
-			jitter->BeginIf(Jitter::CONDITION_EQ);
+			if(m_useLeanEpilog)
 			{
-				jitter->JumpToDynamic(reinterpret_cast<void*>(&BranchBlockTrampoline));
+				jitter->JumpToDynamicWithQuota(
+				    reinterpret_cast<void*>(&BranchBlockTrampoline),
+				    instCount,
+				    offsetof(CMIPS, m_State.cycleQuota),
+				    offsetof(CMIPS, m_State.nHasException));
 			}
-			jitter->EndIf();
+			else
+			{
+				jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
+				jitter->PushCst(0);
+				jitter->BeginIf(Jitter::CONDITION_EQ);
+				{
+					jitter->JumpToDynamic(reinterpret_cast<void*>(&BranchBlockTrampoline));
+				}
+				jitter->EndIf();
+			}
 #endif
 		}
-	}
-	jitter->Else();
-	{
+		else if(m_useLeanEpilog)
+		{
+			jitter->PushRel(offsetof(CMIPS, m_State.cycleQuota));
+			jitter->PushCst(instCount);
+			jitter->Sub();
+			jitter->PullRel(offsetof(CMIPS, m_State.cycleQuota));
+		}
+	};
+
+	const auto emitFallthroughPath = [&]() {
 		jitter->PushRel(offsetof(CMIPS, m_State.nPC));
 		jitter->PushCst(m_end - m_begin + 4);
 		jitter->Add();
 		jitter->PullRel(offsetof(CMIPS, m_State.nPC));
 
 #if !defined(AOT_BUILD_CACHE) && !defined(__EMSCRIPTEN__)
-		jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
-		jitter->PushCst(0);
-		jitter->BeginIf(Jitter::CONDITION_EQ);
+		if(m_useLeanEpilog)
 		{
-			jitter->JumpToDynamic(reinterpret_cast<void*>(&NextBlockTrampoline));
+			jitter->JumpToDynamicWithQuota(
+			    reinterpret_cast<void*>(&NextBlockTrampoline),
+			    instCount,
+			    offsetof(CMIPS, m_State.cycleQuota),
+			    offsetof(CMIPS, m_State.nHasException));
+		}
+		else
+		{
+			jitter->PushRel(offsetof(CMIPS, m_State.nHasException));
+			jitter->PushCst(0);
+			jitter->BeginIf(Jitter::CONDITION_EQ);
+			{
+				jitter->JumpToDynamic(reinterpret_cast<void*>(&NextBlockTrampoline));
+			}
+			jitter->EndIf();
+		}
+#endif
+	};
+
+	switch(ComputeEpilogBranchType())
+	{
+	case EPILOG_BRANCH_TYPE::NONE:
+		emitFallthroughPath();
+		break;
+	case EPILOG_BRANCH_TYPE::ALWAYS_DIRECT:
+		emitBranchPath(true);
+		break;
+	case EPILOG_BRANCH_TYPE::ALWAYS_INDIRECT:
+		emitBranchPath(false);
+		break;
+	case EPILOG_BRANCH_TYPE::CONDITIONAL:
+	default:
+		jitter->PushCst(MIPS_INVALID_PC);
+		jitter->PushRel(offsetof(CMIPS, m_State.nDelayedJumpAddr));
+		jitter->BeginIf(Jitter::CONDITION_NE);
+		{
+			emitBranchPath(true);
+		}
+		jitter->Else();
+		{
+			emitFallthroughPath();
 		}
 		jitter->EndIf();
-#endif
+		break;
 	}
-	jitter->EndIf();
 }
 
 void CBasicBlock::Execute()
@@ -505,10 +806,14 @@ void EmptyBlockHandler(CMIPS* context)
 	context->m_emptyBlockHandler(context);
 }
 
+static volatile uint32 g_blockTrampolineSink = 0;
+
 void NextBlockTrampoline(CMIPS* context)
 {
+	g_blockTrampolineSink = 1;
 }
 
 void BranchBlockTrampoline(CMIPS* context)
 {
+	g_blockTrampolineSink = 2;
 }

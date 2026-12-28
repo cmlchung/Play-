@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <thread>
 #include <future>
 #include "filesystem_def.h"
@@ -11,13 +12,18 @@
 #include "OpticalMedia.h"
 #include "VirtualMachine.h"
 #include "ee/Ee_SubSystem.h"
+#include "ee/EePrecompiler.h"
 #include "iop/Iop_SubSystem.h"
 #include "sound/SoundHandler.h"
 #include "FrameLimiter.h"
 #include "Profiler.h"
+#include "PlayExtension.h"
+
+struct CPlayExtensionAccess;
 
 class CPS2VM : public CVirtualMachine
 {
+	friend struct CPlayExtensionAccess;
 public:
 	struct CPU_UTILISATION_INFO
 	{
@@ -63,6 +69,9 @@ public:
 	void CreateSoundHandler(const CSoundHandler::FactoryFunction&);
 	CSoundHandler* GetSoundHandler();
 	void ReloadSpuBlockCount();
+	void ReloadAudioSettings();
+	void SetAudioVolume(int volume);
+	void SetAudioMuted(bool muted);
 	void DestroySoundHandler();
 
 	void CDROM0_SyncPath();
@@ -70,6 +79,9 @@ public:
 
 	void SetEeFrequencyScale(uint32, uint32);
 	void ReloadFrameRateLimit();
+	void ReloadWidescreenPatch();
+	IPlayExtension& GetPlayExtension() { return *m_extension; }
+	const IPlayExtension& GetPlayExtension() const { return *m_extension; }
 
 	static fs::path GetStateDirectoryPath();
 	fs::path GenerateStatePath(unsigned int) const;
@@ -118,6 +130,9 @@ private:
 	void DestroyVM();
 	bool SaveVMState(const fs::path&);
 	bool LoadVMState(const fs::path&);
+	bool SaveVMStateToBuffer(std::vector<uint8>& out);
+	bool CaptureVMStateArchive(std::shared_ptr<Framework::CZipArchiveWriter>& outArchive);
+	bool LoadVMStateFromBuffer(const std::vector<uint8>& in);
 
 	void SaveVmTimingState(Framework::CZipArchiveWriter&);
 	void LoadVmTimingState(Framework::CZipArchiveReader&);
@@ -192,6 +207,8 @@ private:
 	int16 m_samples[BLOCK_SIZE * MAX_BLOCK_COUNT];
 	int m_currentSpuBlock = 0;
 	int m_spuBlockCount = 0;
+	std::atomic<int> m_audioVolume{100};
+	std::atomic<bool> m_audioMuted{false};
 	CSoundHandler* m_soundHandler = nullptr;
 
 	CScreenPositionListener* m_gunListener = nullptr;
@@ -206,4 +223,8 @@ private:
 	CPS2OS::RequestLoadExecutableEvent::Connection m_OnRequestLoadExecutableConnection;
 	Framework::CSignal<void()>::Connection m_OnExecutableChangeConnection;
 	Framework::CSignal<void()>::Connection m_OnCrtModeChangeConnection;
+
+	std::unique_ptr<CEePrecompiler> m_eePrecompiler;
+	std::unique_ptr<IPlayExtension> m_extension;
+	bool m_fastStepMode = false;
 };

@@ -13,6 +13,10 @@
 #include "vulkan/StructDefs.h"
 #include "vulkan/StructChain.h"
 #include "vulkan/Utils.h"
+#include "vulkan/ShaderModule.h"
+#include "MemStream.h"
+#include "nuanceur/Builder.h"
+#include "nuanceur/generators/SpirvShaderGenerator.h"
 
 #define LOG_NAME ("gsh_vulkan")
 
@@ -162,6 +166,11 @@ void CGSH_Vulkan::InitializeImpl()
 	CreateDevice(m_context->physicalDevice);
 	m_context->device.vkGetDeviceQueue(m_context->device, renderQueueFamily, 0, &m_context->queue);
 	m_context->commandBufferPool = Framework::Vulkan::CCommandBufferPool(m_context->device, renderQueueFamily);
+	{
+		const auto scale = GetDesiredResolutionScale();
+		m_context->resolutionScaleNum = scale.num;
+		m_context->resolutionScaleDen = scale.den;
+	}
 
 	CreateDescriptorPool();
 	CreateMemoryBuffer();
@@ -203,25 +212,7 @@ void CGSH_Vulkan::InitializeImpl()
 	m_context->annotations.SetImageViewName(m_context->swizzleTablePSMZ16View, "Swizzle Table View PSMZ16");
 	m_context->annotations.SetImageViewName(m_context->swizzleTablePSMZ16SView, "Swizzle Table View PSMZ16S");
 
-	m_frameCommandBuffer = std::make_shared<CFrameCommandBuffer>(m_context);
-	m_clutLoad = std::make_shared<CClutLoad>(m_context, m_frameCommandBuffer);
-#if GSH_VULKAN_IS_DESKTOP
-	m_draw = std::make_shared<CDrawDesktop>(m_context, m_frameCommandBuffer);
-#elif GSH_VULKAN_IS_MOBILE
-	m_draw = std::make_shared<CDrawMobile>(m_context, m_frameCommandBuffer);
-#else
-#error Unsupported Vulkan flavor
-#endif
-	if(m_context->surface)
-	{
-		m_present = std::make_shared<CPresent>(m_context);
-	}
-	m_transferHost = std::make_shared<CTransferHost>(m_context, m_frameCommandBuffer);
-	m_transferLocal = std::make_shared<CTransferLocal>(m_context, m_frameCommandBuffer);
-
-	m_frameCommandBuffer->RegisterWriter(m_draw.get());
-	m_frameCommandBuffer->RegisterWriter(m_transferHost.get());
-	m_frameCommandBuffer->BeginFrame();
+	CreatePipelineObjects();
 }
 
 void CGSH_Vulkan::ReleaseImpl()
@@ -234,9 +225,11 @@ void CGSH_Vulkan::ReleaseImpl()
 	m_clutLoad.reset();
 	m_draw.reset();
 	m_present.reset();
+	m_textureCache.reset();
 	m_transferHost.reset();
 	m_transferLocal.reset();
 	m_frameCommandBuffer.reset();
+	DestroyMemorySyncPipelines();
 
 	m_context->device.vkDestroyImageView(m_context->device, m_context->swizzleTablePSMCT32View, nullptr);
 	m_context->device.vkDestroyImageView(m_context->device, m_context->swizzleTablePSMCT16View, nullptr);
@@ -276,6 +269,17 @@ void CGSH_Vulkan::ResetImpl()
 	m_pendingPrimValue = 0;
 	m_regState.isValid = false;
 	ClearClutCache();
+	m_lastHwTexLookup.valid = false;
+	m_lastFbNotify = LAST_FB_NOTIFY{};
+	m_lastDepthNotify = LAST_FB_NOTIFY{};
+	if(m_textureCache)
+	{
+		m_textureCache->ResetCache();
+	}
+	else
+	{
+		m_vramPageState.Reset();
+	}
 	memset(m_memoryCache, 0, RAMSIZE);
 	WriteBackMemoryCache();
 }
@@ -283,11 +287,38 @@ void CGSH_Vulkan::ResetImpl()
 void CGSH_Vulkan::SetPresentationParams(const CGSHandler::PRESENTATION_PARAMS& presentationParams)
 {
 	CGSHandler::SetPresentationParams(presentationParams);
-	m_present->ValidateSwapChain(presentationParams);
+	if(m_present)
+	{
+		m_present->ValidateSwapChain(presentationParams);
+	}
+}
+
+void CGSH_Vulkan::NotifyPreferencesChangedImpl()
+{
+	CGSHandler::NotifyPreferencesChangedImpl();
+
+	const auto desiredScale = GetDesiredResolutionScale();
+	if((desiredScale.num != m_context->resolutionScaleNum) ||
+	   (desiredScale.den != m_context->resolutionScaleDen))
+	{
+		RecreateResolutionResources(desiredScale);
+	}
+
+	if(m_present)
+	{
+		const auto presentMode = static_cast<VULKAN_PRESENT_MODE>(
+		    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE));
+		m_present->SetPresentMode(presentMode);
+
+		const auto postProcessMode = static_cast<POSTPROCESS_MODE>(
+		    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE));
+		m_present->SetPostProcessMode(postProcessMode);
+	}
 }
 
 void CGSH_Vulkan::MarkNewFrame()
 {
+	m_lastHwTexLookup.valid = false;
 	m_drawCallCount = m_frameCommandBuffer->GetFlushCount();
 	m_frameCommandBuffer->ResetFlushCount();
 	m_frameCommandBuffer->EndFrame();
@@ -436,6 +467,29 @@ void CGSH_Vulkan::CreateDevice(VkPhysicalDevice physicalDevice)
 {
 	assert(m_context->device.IsEmpty());
 
+	VkPhysicalDeviceProperties deviceProperties = {};
+	m_context->instance->vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
+
+	VkPhysicalDeviceFeatures supportedFeatures = {};
+	if(auto getFeatures = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
+	       Framework::Vulkan::CLoader::GetInstance().vkGetInstanceProcAddr(*m_context->instance, "vkGetPhysicalDeviceFeatures")))
+	{
+		getFeatures(physicalDevice, &supportedFeatures);
+	}
+
+	bool supportsLinearBlitRGBA8 = false;
+	if(auto getFormatProps = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+	       Framework::Vulkan::CLoader::GetInstance().vkGetInstanceProcAddr(*m_context->instance, "vkGetPhysicalDeviceFormatProperties")))
+	{
+		VkFormatProperties formatProps = {};
+		getFormatProps(physicalDevice, VK_FORMAT_R8G8B8A8_UNORM, &formatProps);
+		const VkFormatFeatureFlags requiredFlags =
+		    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+		    VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+		    VK_FORMAT_FEATURE_BLIT_DST_BIT;
+		supportsLinearBlitRGBA8 = (formatProps.optimalTilingFeatures & requiredFlags) == requiredFlags;
+	}
+
 	float queuePriorities[] = {1.0f};
 
 	auto deviceQueueCreateInfo = Framework::Vulkan::DeviceQueueCreateInfo();
@@ -470,6 +524,14 @@ void CGSH_Vulkan::CreateDevice(VkPhysicalDevice physicalDevice)
 #endif
 #if GSH_VULKAN_IS_DESKTOP
 		physicalDeviceFeatures2.features.shaderInt16 = VK_TRUE;
+		if(supportedFeatures.samplerAnisotropy)
+		{
+			physicalDeviceFeatures2.features.samplerAnisotropy = VK_TRUE;
+		}
+		if(deviceProperties.limits.pointSizeRange[1] > 1.0f)
+		{
+			physicalDeviceFeatures2.features.largePoints = VK_TRUE;
+		}
 #endif
 		createDeviceStructs.AddStruct(physicalDeviceFeatures2);
 	}
@@ -504,10 +566,39 @@ void CGSH_Vulkan::CreateDevice(VkPhysicalDevice physicalDevice)
 	m_context->device = Framework::Vulkan::CDevice(m_instance, physicalDevice, deviceCreateInfo);
 
 	{
-		VkPhysicalDeviceProperties deviceProperties = {};
-		m_context->instance->vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
 		m_context->storageBufferAlignment = deviceProperties.limits.minStorageBufferOffsetAlignment;
 		m_context->computeWorkgroupInvocations = deviceProperties.limits.maxComputeWorkGroupInvocations;
+		m_context->maxPointSize = deviceProperties.limits.pointSizeRange[1];
+		m_context->maxSamplerAnisotropy = supportedFeatures.samplerAnisotropy ? std::min(16.0f, deviceProperties.limits.maxSamplerAnisotropy) : 1.0f;
+		m_context->supportsLinearBlitRGBA8 = supportsLinearBlitRGBA8;
+#if GSH_VULKAN_IS_DESKTOP
+		uint32 maxDim = std::min(deviceProperties.limits.maxImageDimension2D,
+		                         std::min(deviceProperties.limits.maxFramebufferWidth, deviceProperties.limits.maxFramebufferHeight));
+		uint64 maxDeviceLocalHeap = 0;
+		for(uint32 i = 0; i < m_context->physicalDeviceMemoryProperties.memoryHeapCount; i++)
+		{
+			const auto& heap = m_context->physicalDeviceMemoryProperties.memoryHeaps[i];
+			if((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+			{
+				maxDeviceLocalHeap = std::max<uint64>(maxDeviceLocalHeap, heap.size);
+			}
+		}
+		uint32 maxScale = 1;
+		for(uint32 candidate : {2u, 3u, 4u, 8u})
+		{
+			const uint64 ssboBytes = static_cast<uint64>(RAMSIZE) * candidate * candidate;
+			const uint64 totalBytes = ssboBytes * 3; // memoryBuffer + memoryBufferCopy + R8 drawImage
+			if((2048u * candidate <= maxDim) &&
+			   (ssboBytes <= deviceProperties.limits.maxStorageBufferRange) &&
+			   ((maxDeviceLocalHeap == 0) || (totalBytes <= (maxDeviceLocalHeap * 3) / 4)))
+			{
+				maxScale = candidate;
+			}
+		}
+		m_context->maxResolutionScale = maxScale;
+#else
+		m_context->maxResolutionScale = 1;
+#endif
 	}
 
 	m_context->annotations = decltype(m_context->annotations)(m_context->instance, &m_context->device);
@@ -552,6 +643,13 @@ void CGSH_Vulkan::CreateDescriptorPool()
 		poolSizes.push_back(poolSize);
 	}
 
+	{
+		VkDescriptorPoolSize poolSize = {};
+		poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		poolSize.descriptorCount = 0x100;
+		poolSizes.push_back(poolSize);
+	}
+
 	auto descriptorPoolCreateInfo = Framework::Vulkan::DescriptorPoolCreateInfo();
 	descriptorPoolCreateInfo.poolSizeCount = static_cast<uint32>(poolSizes.size());
 	descriptorPoolCreateInfo.pPoolSizes = poolSizes.data();
@@ -561,37 +659,432 @@ void CGSH_Vulkan::CreateDescriptorPool()
 	CHECKVULKANERROR(result);
 }
 
+GS_RESOLUTION_SCALE CGSH_Vulkan::GetDesiredResolutionScale() const
+{
+	const int factor = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_RESOLUTION_FACTOR);
+	auto scale = DecodeResolutionScale(factor);
+	if(m_context->maxResolutionScale <= 1)
+	{
+		return {1, 1};
+	}
+	if(scale.den > 1)
+	{
+		// Fractional scales (1.25x, 1.5x) require at least 2x hardware headroom (4 planes)
+		return (m_context->maxResolutionScale >= 2) ? scale : GS_RESOLUTION_SCALE{1, 1};
+	}
+	if(scale.num > m_context->maxResolutionScale)
+	{
+		scale.num = m_context->maxResolutionScale;
+	}
+	return scale;
+}
+
 void CGSH_Vulkan::CreateMemoryBuffer()
 {
 	assert(m_context->memoryBuffer.IsEmpty());
-	assert(!m_memoryCache);
+
+	const VkDeviceSize scaledRamSize =
+	    static_cast<VkDeviceSize>(RAMSIZE) * m_context->GetPlaneCount();
 
 	m_context->memoryBuffer = Framework::Vulkan::CBuffer(m_context->device,
 	                                                     m_context->physicalDeviceMemoryProperties,
 	                                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 	                                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-	                                                     RAMSIZE);
+	                                                     scaledRamSize);
 	m_context->annotations.SetBufferName(m_context->memoryBuffer, "GS Memory");
 
-	m_memoryCache = new uint8[RAMSIZE];
-	memset(m_memoryCache, 0, RAMSIZE);
-
-	m_context->memoryBuffer.Write(m_context->queue, m_context->commandBufferPool,
-	                              m_context->physicalDeviceMemoryProperties, m_memoryCache);
+	if(!m_memoryCache)
+	{
+		m_memoryCache = new uint8[RAMSIZE];
+		memset(m_memoryCache, 0, RAMSIZE);
+	}
 
 	m_context->memoryBufferCopy = Framework::Vulkan::CBuffer(m_context->device,
 	                                                         m_context->physicalDeviceMemoryProperties,
 	                                                         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 	                                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-	                                                         RAMSIZE);
+	                                                         scaledRamSize);
 	m_context->annotations.SetBufferName(m_context->memoryBufferCopy, "GS Memory Copy");
 
-	m_context->memoryBufferTransfer = Framework::Vulkan::CBuffer(m_context->device,
-	                                                             m_context->physicalDeviceMemoryProperties,
-	                                                             VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-	                                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-	                                                             RAMSIZE);
-	m_context->annotations.SetBufferName(m_context->memoryBufferTransfer, "GS Memory Transfer");
+	if(m_context->memoryBufferTransfer.IsEmpty())
+	{
+		m_context->memoryBufferTransfer = Framework::Vulkan::CBuffer(m_context->device,
+		                                                             m_context->physicalDeviceMemoryProperties,
+		                                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+		                                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+		                                                             RAMSIZE);
+		m_context->annotations.SetBufferName(m_context->memoryBufferTransfer, "GS Memory Transfer");
+	}
+
+	CreateMemorySyncPipelines();
+	UploadMemoryCacheToAllPlanes();
+
+	if(m_textureCache)
+	{
+		m_textureCache->NotifyMemoryReload();
+	}
+}
+
+void CGSH_Vulkan::CreateMemorySyncPipelines()
+{
+	assert(m_memorySyncDescSetLayout == VK_NULL_HANDLE);
+	if(m_context->GetPlaneCount() <= 1)
+	{
+		return;
+	}
+
+	auto result = VK_SUCCESS;
+	const uint32 planeCount = m_context->GetPlaneCount();
+	static constexpr uint32 LOCAL_SIZE = 256;
+
+	{
+		VkDescriptorSetLayoutBinding bindings[2] = {};
+		bindings[0].binding = 0;
+		bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[0].descriptorCount = 1;
+		bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		bindings[1].binding = 1;
+		bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[1].descriptorCount = 1;
+		bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+		auto createInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
+		createInfo.bindingCount = 2;
+		createInfo.pBindings = bindings;
+		result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &createInfo, nullptr, &m_memorySyncDescSetLayout);
+		CHECKVULKANERROR(result);
+	}
+
+	{
+		VkPushConstantRange pushConstant = {};
+		pushConstant.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		pushConstant.offset = 0;
+		pushConstant.size = sizeof(uint32) * 4;
+
+		auto layoutCreateInfo = Framework::Vulkan::PipelineLayoutCreateInfo();
+		layoutCreateInfo.setLayoutCount = 1;
+		layoutCreateInfo.pSetLayouts = &m_memorySyncDescSetLayout;
+		layoutCreateInfo.pushConstantRangeCount = 1;
+		layoutCreateInfo.pPushConstantRanges = &pushConstant;
+		result = m_context->device.vkCreatePipelineLayout(m_context->device, &layoutCreateInfo, nullptr, &m_memorySyncPipelineLayout);
+		CHECKVULKANERROR(result);
+	}
+
+	{
+		auto allocInfo = Framework::Vulkan::DescriptorSetAllocateInfo();
+		allocInfo.descriptorPool = m_context->descriptorPool;
+		allocInfo.descriptorSetCount = 1;
+		allocInfo.pSetLayouts = &m_memorySyncDescSetLayout;
+		result = m_context->device.vkAllocateDescriptorSets(m_context->device, &allocInfo, &m_memorySyncDescSet);
+		CHECKVULKANERROR(result);
+
+		VkDescriptorBufferInfo memBufInfo = {};
+		memBufInfo.buffer = m_context->memoryBuffer;
+		memBufInfo.range = VK_WHOLE_SIZE;
+
+		VkDescriptorBufferInfo xferBufInfo = {};
+		xferBufInfo.buffer = m_context->memoryBufferTransfer;
+		xferBufInfo.range = VK_WHOLE_SIZE;
+
+		VkWriteDescriptorSet writes[2] = {};
+		writes[0] = Framework::Vulkan::WriteDescriptorSet();
+		writes[0].dstSet = m_memorySyncDescSet;
+		writes[0].dstBinding = 0;
+		writes[0].descriptorCount = 1;
+		writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[0].pBufferInfo = &memBufInfo;
+
+		writes[1] = Framework::Vulkan::WriteDescriptorSet();
+		writes[1].dstSet = m_memorySyncDescSet;
+		writes[1].dstBinding = 1;
+		writes[1].descriptorCount = 1;
+		writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		writes[1].pBufferInfo = &xferBufInfo;
+
+		m_context->device.vkUpdateDescriptorSets(m_context->device, 2, writes, 0, nullptr);
+	}
+
+	// Expand 1x transfer buffer -> interleaved scaled memoryBuffer
+	{
+		using namespace Nuanceur;
+		auto b = CShaderBuilder();
+		b.SetMetadata(CShaderBuilder::METADATA_LOCALSIZE_X, LOCAL_SIZE);
+		{
+			auto gid = CInt4Lvalue(b.CreateInputInt(Nuanceur::SEMANTIC_SYSTEM_GIID));
+			auto memoryBuffer = CArrayUintValue(b.CreateUniformArrayUint("memoryBuffer", 0));
+			auto transferBuffer = CArrayUintValue(b.CreateUniformArrayUint("transferBuffer", 1));
+			auto params = CInt4Lvalue(b.CreateUniformInt4("syncParams", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+			auto wordOffset = params->x();
+			auto wordCount = params->y();
+			auto idx = gid->x();
+			auto plane = gid->z();
+			BeginIf(b, idx >= wordCount);
+			{
+				Return(b);
+			}
+			EndIf(b);
+			auto srcWord = wordOffset + idx;
+			auto val = Load(transferBuffer, srcWord);
+			auto dstWord = (srcWord * NewInt(b, static_cast<int32>(planeCount))) + plane;
+			Store(memoryBuffer, dstWord, val);
+		}
+		Framework::CMemStream stream;
+		Nuanceur::CSpirvShaderGenerator::Generate(stream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_COMPUTE);
+		stream.Seek(0, Framework::STREAM_SEEK_SET);
+		auto shader = Framework::Vulkan::CShaderModule(m_context->device, stream);
+
+		auto createInfo = Framework::Vulkan::ComputePipelineCreateInfo();
+		createInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		createInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		createInfo.stage.pName = "main";
+		createInfo.stage.module = shader;
+		createInfo.layout = m_memorySyncPipelineLayout;
+		result = m_context->device.vkCreateComputePipelines(m_context->device, VK_NULL_HANDLE, 1, &createInfo, nullptr, &m_expandMemoryPipeline);
+		CHECKVULKANERROR(result);
+	}
+
+	// Extract Plane 0 from interleaved scaled memoryBuffer -> 1x transfer buffer
+	{
+		using namespace Nuanceur;
+		auto b = CShaderBuilder();
+		b.SetMetadata(CShaderBuilder::METADATA_LOCALSIZE_X, LOCAL_SIZE);
+		{
+			auto gid = CInt4Lvalue(b.CreateInputInt(Nuanceur::SEMANTIC_SYSTEM_GIID));
+			auto memoryBuffer = CArrayUintValue(b.CreateUniformArrayUint("memoryBuffer", 0));
+			auto transferBuffer = CArrayUintValue(b.CreateUniformArrayUint("transferBuffer", 1));
+			auto params = CInt4Lvalue(b.CreateUniformInt4("syncParams", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+			auto wordOffset = params->x();
+			auto wordCount = params->y();
+			auto idx = gid->x();
+			BeginIf(b, idx >= wordCount);
+			{
+				Return(b);
+			}
+			EndIf(b);
+			auto dstWord = wordOffset + idx;
+			auto srcWord = dstWord * NewInt(b, static_cast<int32>(planeCount));
+			auto val = Load(memoryBuffer, srcWord);
+			Store(transferBuffer, dstWord, val);
+		}
+		Framework::CMemStream stream;
+		Nuanceur::CSpirvShaderGenerator::Generate(stream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_COMPUTE);
+		stream.Seek(0, Framework::STREAM_SEEK_SET);
+		auto shader = Framework::Vulkan::CShaderModule(m_context->device, stream);
+
+		auto createInfo = Framework::Vulkan::ComputePipelineCreateInfo();
+		createInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		createInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		createInfo.stage.pName = "main";
+		createInfo.stage.module = shader;
+		createInfo.layout = m_memorySyncPipelineLayout;
+		result = m_context->device.vkCreateComputePipelines(m_context->device, VK_NULL_HANDLE, 1, &createInfo, nullptr, &m_extractMemoryPipeline);
+		CHECKVULKANERROR(result);
+	}
+}
+
+void CGSH_Vulkan::DestroyMemorySyncPipelines()
+{
+	if(m_expandMemoryPipeline != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyPipeline(m_context->device, m_expandMemoryPipeline, nullptr);
+		m_expandMemoryPipeline = VK_NULL_HANDLE;
+	}
+	if(m_extractMemoryPipeline != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyPipeline(m_context->device, m_extractMemoryPipeline, nullptr);
+		m_extractMemoryPipeline = VK_NULL_HANDLE;
+	}
+	if(m_memorySyncPipelineLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyPipelineLayout(m_context->device, m_memorySyncPipelineLayout, nullptr);
+		m_memorySyncPipelineLayout = VK_NULL_HANDLE;
+	}
+	if(m_memorySyncDescSetLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_memorySyncDescSetLayout, nullptr);
+		m_memorySyncDescSetLayout = VK_NULL_HANDLE;
+	}
+	m_memorySyncDescSet = VK_NULL_HANDLE;
+}
+
+void CGSH_Vulkan::CreatePipelineObjects()
+{
+	m_frameCommandBuffer = std::make_shared<CFrameCommandBuffer>(m_context);
+	m_clutLoad = std::make_shared<CClutLoad>(m_context, m_frameCommandBuffer);
+#if GSH_VULKAN_IS_DESKTOP
+	m_draw = std::make_shared<CDrawDesktop>(m_context, m_frameCommandBuffer);
+	m_textureCache = std::make_shared<CTextureCache>(m_context, m_frameCommandBuffer, &m_vramPageState);
+#elif GSH_VULKAN_IS_MOBILE
+	m_draw = std::make_shared<CDrawMobile>(m_context, m_frameCommandBuffer);
+#else
+#error Unsupported Vulkan flavor
+#endif
+	if(m_context->surface)
+	{
+		m_present = std::make_shared<CPresent>(m_context);
+	}
+	m_transferHost = std::make_shared<CTransferHost>(m_context, m_frameCommandBuffer);
+	m_transferLocal = std::make_shared<CTransferLocal>(m_context, m_frameCommandBuffer);
+
+	m_frameCommandBuffer->RegisterWriter(m_draw.get());
+	if(m_textureCache)
+	{
+		m_frameCommandBuffer->RegisterWriter(m_textureCache.get());
+	}
+	m_frameCommandBuffer->RegisterWriter(m_transferHost.get());
+	m_frameCommandBuffer->BeginFrame();
+}
+
+void CGSH_Vulkan::UploadMemoryCacheToAllPlanes()
+{
+	auto result = VK_SUCCESS;
+
+	{
+		void* bufferPtr = nullptr;
+		result = m_context->device.vkMapMemory(m_context->device, m_context->memoryBufferTransfer.GetMemory(), 0, RAMSIZE, 0, &bufferPtr);
+		CHECKVULKANERROR(result);
+		memcpy(bufferPtr, m_memoryCache, RAMSIZE);
+		m_context->device.vkUnmapMemory(m_context->device, m_context->memoryBufferTransfer.GetMemory());
+	}
+
+	auto commandBuffer = m_context->commandBufferPool.AllocateBuffer();
+	auto commandBufferBeginInfo = Framework::Vulkan::CommandBufferBeginInfo();
+	commandBufferBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	result = m_context->device.vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo);
+	CHECKVULKANERROR(result);
+
+	const uint32 planeCount = m_context->GetPlaneCount();
+	if(planeCount <= 1)
+	{
+		VkBufferCopy copy = {};
+		copy.srcOffset = 0;
+		copy.dstOffset = 0;
+		copy.size = RAMSIZE;
+		m_context->device.vkCmdCopyBuffer(commandBuffer, m_context->memoryBufferTransfer, m_context->memoryBuffer, 1, &copy);
+	}
+	else
+	{
+		const uint32 wordCount = RAMSIZE / 4;
+		uint32 params[4] = {0, wordCount, planeCount, 0};
+		m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_memorySyncPipelineLayout, 0, 1, &m_memorySyncDescSet, 0, nullptr);
+		m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_expandMemoryPipeline);
+		m_context->device.vkCmdPushConstants(commandBuffer, m_memorySyncPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+		m_context->device.vkCmdDispatch(commandBuffer, (wordCount + 255) / 256, 1, planeCount);
+	}
+
+	result = m_context->device.vkEndCommandBuffer(commandBuffer);
+	CHECKVULKANERROR(result);
+
+	auto submitInfo = Framework::Vulkan::SubmitInfo();
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &commandBuffer;
+	result = m_context->device.vkQueueSubmit(m_context->queue, 1, &submitInfo, VK_NULL_HANDLE);
+	CHECKVULKANERROR(result);
+
+	result = m_context->device.vkQueueWaitIdle(m_context->queue);
+	CHECKVULKANERROR(result);
+
+	m_context->commandBufferPool.FreeBuffer(commandBuffer);
+}
+
+void CGSH_Vulkan::DownloadMemoryCacheFromPlane0()
+{
+	auto result = VK_SUCCESS;
+
+	auto commandBuffer = m_context->commandBufferPool.AllocateBuffer();
+	auto commandBufferBeginInfo = Framework::Vulkan::CommandBufferBeginInfo();
+	commandBufferBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	result = m_context->device.vkBeginCommandBuffer(commandBuffer, &commandBufferBeginInfo);
+	CHECKVULKANERROR(result);
+
+	const uint32 planeCount = m_context->GetPlaneCount();
+	if(planeCount <= 1)
+	{
+		VkBufferCopy copy = {};
+		copy.srcOffset = 0;
+		copy.dstOffset = 0;
+		copy.size = RAMSIZE;
+		m_context->device.vkCmdCopyBuffer(commandBuffer, m_context->memoryBuffer, m_context->memoryBufferTransfer, 1, &copy);
+	}
+	else
+	{
+		const uint32 wordCount = RAMSIZE / 4;
+		uint32 params[4] = {0, wordCount, planeCount, 0};
+		m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_memorySyncPipelineLayout, 0, 1, &m_memorySyncDescSet, 0, nullptr);
+		m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_extractMemoryPipeline);
+		m_context->device.vkCmdPushConstants(commandBuffer, m_memorySyncPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+		m_context->device.vkCmdDispatch(commandBuffer, (wordCount + 255) / 256, 1, 1);
+
+		auto barrier = Framework::Vulkan::MemoryBarrier();
+		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		m_context->device.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+		                                       0, 1, &barrier, 0, nullptr, 0, nullptr);
+	}
+
+	result = m_context->device.vkEndCommandBuffer(commandBuffer);
+	CHECKVULKANERROR(result);
+
+	auto submitInfo = Framework::Vulkan::SubmitInfo();
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &commandBuffer;
+	result = m_context->device.vkQueueSubmit(m_context->queue, 1, &submitInfo, VK_NULL_HANDLE);
+	CHECKVULKANERROR(result);
+
+	result = m_context->device.vkQueueWaitIdle(m_context->queue);
+	CHECKVULKANERROR(result);
+
+	m_context->commandBufferPool.FreeBuffer(commandBuffer);
+
+	{
+		void* bufferPtr = nullptr;
+		result = m_context->device.vkMapMemory(m_context->device, m_context->memoryBufferTransfer.GetMemory(), 0, RAMSIZE, 0, &bufferPtr);
+		CHECKVULKANERROR(result);
+		memcpy(m_memoryCache, bufferPtr, RAMSIZE);
+		m_context->device.vkUnmapMemory(m_context->device, m_context->memoryBufferTransfer.GetMemory());
+	}
+}
+
+void CGSH_Vulkan::RecreateResolutionResources(GS_RESOLUTION_SCALE newScale)
+{
+	CLog::GetInstance().Print(LOG_NAME, "Changing Vulkan internal resolution scale from %u/%ux to %u/%ux.\r\n",
+	                          m_context->resolutionScaleNum, m_context->resolutionScaleDen,
+	                          newScale.num, newScale.den);
+
+	SyncMemoryCache();
+
+	if(m_frameCommandBuffer)
+	{
+		m_frameCommandBuffer->EndFrame();
+	}
+	m_context->device.vkQueueWaitIdle(m_context->queue);
+
+	m_clutLoad.reset();
+	m_draw.reset();
+	m_present.reset();
+	m_textureCache.reset();
+	m_transferHost.reset();
+	m_transferLocal.reset();
+	m_frameCommandBuffer.reset();
+	DestroyMemorySyncPipelines();
+
+	m_context->device.vkDestroyDescriptorPool(m_context->device, m_context->descriptorPool, nullptr);
+	m_context->descriptorPool = VK_NULL_HANDLE;
+	m_context->memoryBuffer.Reset();
+	m_context->memoryBufferCopy.Reset();
+
+	m_context->resolutionScaleNum = newScale.num;
+	m_context->resolutionScaleDen = newScale.den;
+
+	CreateDescriptorPool();
+	CreateMemoryBuffer();
+	CreatePipelineObjects();
+
+	m_regState.isValid = false;
+	ClearClutCache();
+	m_lastHwTexLookup.valid = false;
+	m_lastFbNotify = LAST_FB_NOTIFY{};
+	m_lastDepthNotify = LAST_FB_NOTIFY{};
 }
 
 void CGSH_Vulkan::CreateClutBuffer()
@@ -982,10 +1475,190 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 	}
 	pipelineCaps.textureUseMemoryCopy = needsTextureCopy;
 
+	if(m_textureCache)
+	{
+		// Invalidate any host-uploaded texture pages overlapped by framebuffer/depthbuffer draws (channel-aware:
+		// 24-bit PSMCT24/PSMZ24 writes only affect Low24, leaving PSMT8H/PSMT4HL/PSMT4HH upper-byte textures intact!)
+		const uint32 drawHeight = std::min<uint32>(scissor.scay1 + 1, 512u);
+		const uint32 fbAddr = frame.GetBasePtr();
+		const uint32 fbWidth = frame.GetWidth();
+		if(fbWriteMask != 0 && fbWidth != 0 && drawHeight != 0)
+		{
+			const bool fbIs24 = CGsPixelFormats::IsPsm24Bits(frame.nPsm);
+			const bool fbWritesLow24 = ((fbWriteMask & 0x00FFFFFF) != 0);
+			const bool fbWritesHigh8 = !fbIs24 && ((fbWriteMask & 0xFF000000) != 0);
+			const uint32 fbPsmKey = frame.nPsm | (fbWritesLow24 ? 0x100u : 0u) | (fbWritesHigh8 ? 0x200u : 0u);
+			if((m_lastFbNotify.addr != fbAddr) || (m_lastFbNotify.width != fbWidth) ||
+			   (m_lastFbNotify.height < drawHeight) || (m_lastFbNotify.psm != fbPsmKey) ||
+			   (m_lastFbNotify.hostGen != m_vramPageState.hostTransferGen))
+			{
+				const auto fbPageSize = CGsPixelFormats::GetPsmPageSize(frame.nPsm);
+				const uint32 fbPagesX = (fbWidth + fbPageSize.first - 1) / fbPageSize.first;
+				const uint32 fbPagesY = (drawHeight + fbPageSize.second - 1) / fbPageSize.second;
+				m_textureCache->NotifyFramebufferWrite(fbAddr, fbPagesX * fbPagesY * CGsPixelFormats::PAGESIZE, fbWritesLow24, fbWritesHigh8);
+				m_lastFbNotify = {fbAddr, fbWidth, drawHeight, fbPsmKey, m_vramPageState.hostTransferGen};
+			}
+		}
+		if(pipelineCaps.writeDepth && fbWidth != 0 && drawHeight != 0)
+		{
+			const uint32 depthAddr = zbuf.GetBasePtr();
+			const uint32 depthPsm = zbuf.nPsm | 0x30;
+			const bool depthWritesHigh8 = !CGsPixelFormats::IsPsm24Bits(depthPsm);
+			if((m_lastDepthNotify.addr != depthAddr) || (m_lastDepthNotify.width != fbWidth) ||
+			   (m_lastDepthNotify.height < drawHeight) || (m_lastDepthNotify.psm != depthPsm) ||
+			   (m_lastDepthNotify.hostGen != m_vramPageState.hostTransferGen))
+			{
+				const auto depthPageSize = CGsPixelFormats::GetPsmPageSize(depthPsm);
+				const uint32 depthPagesX = (fbWidth + depthPageSize.first - 1) / depthPageSize.first;
+				const uint32 depthPagesY = (drawHeight + depthPageSize.second - 1) / depthPageSize.second;
+				m_textureCache->NotifyFramebufferWrite(depthAddr, depthPagesX * depthPagesY * CGsPixelFormats::PAGESIZE, true, depthWritesHigh8);
+				m_lastDepthNotify = {depthAddr, fbWidth, drawHeight, depthPsm, m_vramPageState.hostTransferGen};
+			}
+		}
+	}
+
+	VkDescriptorSet hwTextureDescSet = VK_NULL_HANDLE;
+	uint32 hwRegionClampU = 0;
+	uint32 hwRegionClampV = 0;
+	if(m_textureCache && prim.nTexture)
+	{
+		const uint64 curClutKey = m_activeClutValid ? static_cast<uint64>(m_activeClutKey) : 0ULL;
+		const bool fastHit =
+		    m_lastHwTexLookup.valid &&
+		    (m_lastHwTexLookup.tex0 == tex0) &&
+		    (m_lastHwTexLookup.tex1 == tex1) &&
+		    (m_lastHwTexLookup.clamp == clamp) &&
+		    (m_lastHwTexLookup.texA == texA) &&
+		    (m_lastHwTexLookup.fbFormat == pipelineCaps.framebufferFormat) &&
+		    (m_lastHwTexLookup.depthFormat == pipelineCaps.depthbufferFormat) &&
+		    (m_lastHwTexLookup.needsTextureCopy == needsTextureCopy) &&
+		    (m_lastHwTexLookup.clutValid == m_activeClutValid) &&
+		    (m_lastHwTexLookup.clutKey == curClutKey) &&
+		    (m_lastHwTexLookup.clutOffset == m_activeClutBufferOffset) &&
+		    (m_lastHwTexLookup.vramWriteGen == m_vramPageState.vramWriteGen);
+
+		if(fastHit)
+		{
+			hwTextureDescSet = m_lastHwTexLookup.descSet;
+			hwRegionClampU = m_lastHwTexLookup.regionClampU;
+			hwRegionClampV = m_lastHwTexLookup.regionClampV;
+		}
+		else
+		{
+			auto resolveClampAxis = [](uint32 mode, uint32 minVal, uint32 maxVal, uint32 texDim, bool& outSamplerClamp, uint32& outShaderRegionClamp) -> bool {
+				switch(mode)
+				{
+				case CLAMP_MODE_REPEAT:
+					outSamplerClamp = false;
+					outShaderRegionClamp = 0;
+					return true;
+				case CLAMP_MODE_CLAMP:
+					outSamplerClamp = true;
+					outShaderRegionClamp = 0;
+					return true;
+				case CLAMP_MODE_REGION_CLAMP:
+					outSamplerClamp = true;
+					if((minVal == 0) && (maxVal >= (texDim - 1)))
+					{
+						outShaderRegionClamp = 0;
+					}
+					else if(minVal <= maxVal)
+					{
+						outShaderRegionClamp = CLAMP_MODE_REGION_CLAMP;
+					}
+					else
+					{
+						return false;
+					}
+					return true;
+				case CLAMP_MODE_REGION_REPEAT:
+					// Full-texture repeat via REGION_REPEAT: (coord & (texDim - 1)) | 0
+					if((minVal == (texDim - 1)) && (maxVal == 0))
+					{
+						outSamplerClamp = false;
+						outShaderRegionClamp = 0;
+						return true;
+					}
+					return false;
+				default:
+					return false;
+				}
+			};
+
+			bool samplerClampU = false, samplerClampV = false;
+			const bool clampOk =
+			    resolveClampAxis(clamp.nWMS, clamp.GetMinU(), clamp.GetMaxU(), tex0.GetWidth(), samplerClampU, hwRegionClampU) &&
+			    resolveClampAxis(clamp.nWMT, clamp.GetMinV(), clamp.GetMaxV(), tex0.GetHeight(), samplerClampV, hwRegionClampV);
+			const bool isIndexed = CGsPixelFormats::IsPsmIDTEX(tex0.nPsm);
+			const bool clutOk = !isIndexed || (m_activeClutValid && (m_activeClutKey.csm == 0));
+
+			if(!needsTextureCopy && !pipelineCaps.textureUseDynamicMipLOD && (texMipLevel == 0) && clampOk && clutOk)
+			{
+				CTextureCache::TEXTURE_REQUEST req;
+				req.texBufAddr = texBufPtr;
+				req.texBufWidth = texBufWidth;
+				req.texWidth = tex0.GetWidth();
+				req.texHeight = tex0.GetHeight();
+				req.texPsm = tex0.nPsm;
+				req.clutPsm = tex0.nCPSM;
+				req.texCsa = tex0.nCSA * 0x10;
+				req.texA0 = texA.nTA0;
+				req.texA1 = texA.nTA1;
+				req.texHasAlpha = (tex0.nColorComp != 0);
+				req.texBlackIsTransparent = (texA.nAEM != 0);
+				req.isIndexed = isIndexed;
+				req.clutKey = isIndexed ? curClutKey : 0ULL;
+				req.clutBufPtr = isIndexed ? m_activeClutBufPtr : 0;
+				req.clutBufferOffset = isIndexed ? m_activeClutBufferOffset : 0;
+				req.linearFilter = (pipelineCaps.textureUseLinearFiltering != 0);
+				req.clampU = samplerClampU;
+				req.clampV = samplerClampV;
+				req.fbFormat = pipelineCaps.framebufferFormat;
+				req.depthFormat = pipelineCaps.depthbufferFormat;
+
+				hwTextureDescSet = m_textureCache->GetOrCreateTexture(req, [this]() { m_draw->FlushRenderPass(); });
+			}
+
+			m_lastHwTexLookup.valid = true;
+			m_lastHwTexLookup.tex0 = tex0;
+			m_lastHwTexLookup.tex1 = tex1;
+			m_lastHwTexLookup.clamp = clamp;
+			m_lastHwTexLookup.texA = texA;
+			m_lastHwTexLookup.fbFormat = pipelineCaps.framebufferFormat;
+			m_lastHwTexLookup.depthFormat = pipelineCaps.depthbufferFormat;
+			m_lastHwTexLookup.needsTextureCopy = needsTextureCopy;
+			m_lastHwTexLookup.clutValid = m_activeClutValid;
+			m_lastHwTexLookup.clutKey = curClutKey;
+			m_lastHwTexLookup.clutOffset = m_activeClutBufferOffset;
+			m_lastHwTexLookup.vramWriteGen = m_vramPageState.vramWriteGen;
+			m_lastHwTexLookup.descSet = hwTextureDescSet;
+			m_lastHwTexLookup.regionClampU = hwRegionClampU;
+			m_lastHwTexLookup.regionClampV = hwRegionClampV;
+		}
+
+		if(hwTextureDescSet != VK_NULL_HANDLE)
+		{
+			pipelineCaps.textureUseHardwareImage = 1;
+			pipelineCaps.textureFormat = 0;
+			pipelineCaps.clutFormat = 0;
+			pipelineCaps.textureBlackIsTransparent = 0;
+			pipelineCaps.textureUseLinearFiltering = 0;
+			pipelineCaps.texClampU = hwRegionClampU;
+			pipelineCaps.texClampV = hwRegionClampV;
+			pipelineCaps.textureUseDynamicMipLOD = 0;
+			pipelineCaps.textureUseMemoryCopy = 0;
+		}
+	}
+
+	const bool needsPushTexRegion = (hwRegionClampU != 0) || (hwRegionClampV != 0);
 	m_draw->SetPipelineCaps(pipelineCaps);
+	m_draw->SetHardwareTexture(hwTextureDescSet);
 	m_draw->SetFramebufferParams(frame.GetBasePtr(), frame.GetWidth(), fbWriteMask);
 	m_draw->SetDepthbufferParams(zbuf.GetBasePtr(), frame.GetWidth());
-	m_draw->SetTextureParams(texBufPtr, texBufWidth, tex0.GetWidth(), tex0.GetHeight(), texMipLevel, tex0.nCSA * 0x10);
+	if(!pipelineCaps.textureUseHardwareImage || needsPushTexRegion)
+	{
+		m_draw->SetTextureParams(texBufPtr, texBufWidth, tex0.GetWidth(), tex0.GetHeight(), texMipLevel, tex0.nCSA * 0x10);
+	}
 	if(
 	    pipelineCaps.textureUseDynamicMipLOD &&
 	    (!m_regState.isValid ||
@@ -1004,10 +1677,16 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 		}
 		m_draw->SetMipParams(mipBufs, tex1.nMaxMip, tex1.GetK(), tex1.nLODL);
 	}
-	m_draw->SetTextureAlphaParams(texA.nTA0, texA.nTA1);
-	m_draw->SetTextureClampParams(
-	    clamp.GetMinU(), clamp.GetMinV(),
-	    clamp.GetMaxU(), clamp.GetMaxV());
+	if(!pipelineCaps.textureUseHardwareImage)
+	{
+		m_draw->SetTextureAlphaParams(texA.nTA0, texA.nTA1);
+	}
+	if(!pipelineCaps.textureUseHardwareImage || needsPushTexRegion)
+	{
+		m_draw->SetTextureClampParams(
+		    clamp.GetMinU(), clamp.GetMinV(),
+		    clamp.GetMaxU(), clamp.GetMaxV());
+	}
 	m_draw->SetFogParams(
 	    static_cast<float>(fogCol.nFCR) / 255.f,
 	    static_cast<float>(fogCol.nFCG) / 255.f,
@@ -1335,6 +2014,11 @@ void CGSH_Vulkan::ClearClutCache()
 	memset(&m_clutStates, 0, sizeof(m_clutStates));
 	m_lastClutFillCacheIndex = -1;
 	m_lastClutFillPointer = -1;
+	m_activeClutValid = false;
+	m_activeClutKey <<= 0;
+	m_activeClutBufPtr = 0;
+	m_activeClutBufferOffset = 0;
+	m_lastHwTexLookup.valid = false;
 }
 
 int32 CGSH_Vulkan::FindCachedClut(const CLUTKEY& key) const
@@ -1463,6 +2147,14 @@ void CGSH_Vulkan::ProcessHostToLocalTransfer()
 	m_transferHost->SetPipelineCaps(pipelineCaps);
 	m_transferHost->DoTransfer(m_xferBuffer);
 
+	if(m_textureCache && (trxReg.nRRW != 0) && (trxReg.nRRH != 0))
+	{
+		auto [dstAddr, dstSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
+		m_textureCache->NotifyHostTransfer(dstAddr, dstSize, bltBuf.nDstPsm, bltBuf.GetDstWidth(),
+		                                   trxPos.nDSAX, trxPos.nDSAY, trxReg.nRRW, trxReg.nRRH,
+		                                   m_xferBuffer.data(), m_xferBuffer.size());
+	}
+
 	m_xferBuffer.clear();
 }
 
@@ -1500,21 +2192,56 @@ void CGSH_Vulkan::ProcessLocalToHostTransfer()
 
 		auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
 
+		const uint32 planeCount = m_context->GetPlaneCount();
+		if(planeCount <= 1)
 		{
-			auto memoryBarrier = Framework::Vulkan::MemoryBarrier();
-			memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-			memoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+			{
+				auto memoryBarrier = Framework::Vulkan::MemoryBarrier();
+				memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				memoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
-			m_context->device.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-			                                       0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+				m_context->device.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+				                                       0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+			}
+
+			{
+				VkBufferCopy bufferCopy = {};
+				bufferCopy.size = copySize;
+				bufferCopy.dstOffset = copyBase;
+				bufferCopy.srcOffset = copyBase;
+				m_context->device.vkCmdCopyBuffer(commandBuffer, srcBuffer, dstBuffer, 1, &bufferCopy);
+			}
 		}
-
+		else
 		{
-			VkBufferCopy bufferCopy = {};
-			bufferCopy.size = copySize;
-			bufferCopy.dstOffset = copyBase;
-			bufferCopy.srcOffset = copyBase;
-			m_context->device.vkCmdCopyBuffer(commandBuffer, srcBuffer, dstBuffer, 1, &bufferCopy);
+			{
+				auto memoryBarrier = Framework::Vulkan::MemoryBarrier();
+				memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+				m_context->device.vkCmdPipelineBarrier(commandBuffer,
+				                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				                                       0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+			}
+
+			const uint32 wordOffset = copyBase / 4;
+			const uint32 wordEnd = std::min<uint32>(RAMSIZE / 4, (copyBase + copySize + 3) / 4);
+			const uint32 wordCount = (wordEnd > wordOffset) ? (wordEnd - wordOffset) : 0;
+			if(wordCount > 0)
+			{
+				uint32 params[4] = {wordOffset, wordCount, planeCount, 0};
+				m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_memorySyncPipelineLayout, 0, 1, &m_memorySyncDescSet, 0, nullptr);
+				m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_extractMemoryPipeline);
+				m_context->device.vkCmdPushConstants(commandBuffer, m_memorySyncPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(params), params);
+				m_context->device.vkCmdDispatch(commandBuffer, (wordCount + 255) / 256, 1, 1);
+
+				auto hostBarrier = Framework::Vulkan::MemoryBarrier();
+				hostBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+				m_context->device.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+				                                       0, 1, &hostBarrier, 0, nullptr, 0, nullptr);
+			}
 		}
 
 		if(!transfer->second.IsRecurring())
@@ -1577,10 +2304,11 @@ void CGSH_Vulkan::ProcessLocalToLocalTransfer()
 
 		auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
 
+		const VkDeviceSize planeCount = m_context->GetPlaneCount();
 		VkBufferCopy bufferCopy = {};
-		bufferCopy.srcOffset = transferAddress;
-		bufferCopy.dstOffset = transferAddress;
-		bufferCopy.size = transferSize;
+		bufferCopy.srcOffset = static_cast<VkDeviceSize>(transferAddress) * planeCount;
+		bufferCopy.dstOffset = static_cast<VkDeviceSize>(transferAddress) * planeCount;
+		bufferCopy.size = static_cast<VkDeviceSize>(transferSize) * planeCount;
 
 		m_context->device.vkCmdCopyBuffer(commandBuffer, m_context->memoryBuffer, m_context->memoryBufferCopy, 1, &bufferCopy);
 
@@ -1589,6 +2317,12 @@ void CGSH_Vulkan::ProcessLocalToLocalTransfer()
 
 	m_transferLocal->SetPipelineCaps(pipelineCaps);
 	m_transferLocal->DoTransfer();
+
+	if(m_textureCache && (trxReg.nRRW != 0) && (trxReg.nRRH != 0))
+	{
+		auto [dstAddr, dstSize] = GsTransfer::GetDstRange(bltBuf, trxReg, trxPos);
+		m_textureCache->NotifyLocalTransfer(dstAddr, dstSize, bltBuf.nDstPsm);
+	}
 }
 
 void CGSH_Vulkan::ProcessClutTransfer(uint32 csa, uint32)
@@ -1608,20 +2342,29 @@ void CGSH_Vulkan::TransferWrite(const uint8* imageData, uint32 length)
 
 void CGSH_Vulkan::WriteBackMemoryCache()
 {
-	m_frameCommandBuffer->Flush();
+	if(m_frameCommandBuffer)
+	{
+		m_frameCommandBuffer->Flush();
+	}
 	m_context->device.vkQueueWaitIdle(m_context->queue);
 
-	m_context->memoryBuffer.Write(m_context->queue, m_context->commandBufferPool,
-	                              m_context->physicalDeviceMemoryProperties, m_memoryCache);
+	UploadMemoryCacheToAllPlanes();
+
+	if(m_textureCache)
+	{
+		m_textureCache->NotifyMemoryReload();
+	}
 }
 
 void CGSH_Vulkan::SyncMemoryCache()
 {
-	m_frameCommandBuffer->Flush();
+	if(m_frameCommandBuffer)
+	{
+		m_frameCommandBuffer->Flush();
+	}
 	m_context->device.vkQueueWaitIdle(m_context->queue);
 
-	m_context->memoryBuffer.Read(m_context->queue, m_context->commandBufferPool,
-	                             m_context->physicalDeviceMemoryProperties, m_memoryCache);
+	DownloadMemoryCacheFromPlane0();
 }
 
 void CGSH_Vulkan::SyncCLUT(const TEX0& tex0)
@@ -1636,6 +2379,10 @@ void CGSH_Vulkan::SyncCLUT(const TEX0& tex0)
 		{
 			uint32 clutBufferOffset = sizeof(uint32) * CLUTENTRYCOUNT * m_lastClutFillCacheIndex;
 			m_draw->SetClutBufferOffset(clutBufferOffset);
+			m_activeClutBufferOffset = clutBufferOffset;
+			m_activeClutKey = m_clutStates[m_lastClutFillCacheIndex];
+			m_activeClutBufPtr = m_activeClutKey.cbp * 0x100;
+			m_activeClutValid = true;
 		}
 		return;
 	}
@@ -1657,6 +2404,10 @@ void CGSH_Vulkan::SyncCLUT(const TEX0& tex0)
 
 	uint32 clutBufferOffset = sizeof(uint32) * CLUTENTRYCOUNT * clutCacheIndex;
 	m_draw->SetClutBufferOffset(clutBufferOffset);
+	m_activeClutBufferOffset = clutBufferOffset;
+	m_activeClutKey = clutKey;
+	m_activeClutBufPtr = tex0.GetCLUTPtr();
+	m_activeClutValid = true;
 
 	if(tex0.nCSM == 0)
 	{
@@ -1740,7 +2491,7 @@ Framework::CBitmap CGSH_Vulkan::GetTexture(uint64 tex0Reg, uint32 maxMip, uint64
 
 int CGSH_Vulkan::GetFramebufferScale()
 {
-	return 1;
+	return static_cast<int>(m_context->resolutionScaleNum / m_context->resolutionScaleDen);
 }
 
 const CGSHandler::VERTEX* CGSH_Vulkan::GetInputVertices() const

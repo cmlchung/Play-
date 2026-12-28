@@ -35,7 +35,15 @@ public class NativeInterop
 
 	public static native void bootDiskImage(String selectedFilePath);
 
+	public static native void bootArcadeMachine(String selectedFilePath);
+
 	public static native void setupGsHandler(Surface surface);
 
 	public static native void notifyPreferencesChanged();
+
+	public static native String getPlayVersion();
+
+	public static native String getBaseDataPath();
+
+	public static native String getSpectateOverlayInfo();
 }

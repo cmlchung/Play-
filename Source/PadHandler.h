@@ -8,6 +8,7 @@ class CPadHandler
 {
 public:
 	typedef std::function<CPadHandler*(void)> FactoryFunction;
+	typedef std::list<CPadInterface*> ListenerList;
 
 	CPadHandler() = default;
 	virtual ~CPadHandler() = default;
@@ -15,8 +16,8 @@ public:
 	void InsertListener(CPadInterface*);
 	bool HasListener(CPadInterface*) const;
 	void RemoveAllListeners();
+	const ListenerList& GetListeners() const { return m_interfaces; }
 
 protected:
-	typedef std::list<CPadInterface*> ListenerList;
 	ListenerList m_interfaces;
 };

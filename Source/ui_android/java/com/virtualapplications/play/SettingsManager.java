@@ -18,4 +18,8 @@ public class SettingsManager
 	public static native int getPreferenceInteger(String name);
 
 	public static native void setPreferenceInteger(String name, int value);
+
+	public static native String getPreferenceString(String name);
+
+	public static native void setPreferenceString(String name, String value);
 }

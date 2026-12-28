@@ -1204,7 +1204,14 @@ void CIoman::LoadFilesState(Framework::CZipArchiveReader& archive)
 		fileInfo.path = path;
 		fileInfo.descPtr = descPtr;
 		fileInfo.stream = (descPtr == 0) ? OpenInternal(flags, path.c_str()) : nullptr;
-		fileInfo.stream->Seek(position, Framework::STREAM_SEEK_SET);
+		if(fileInfo.stream)
+		{
+			if(position < 0)
+			{
+				throw std::runtime_error("Invalid file position in savestate.");
+			}
+			fileInfo.stream->Seek(position, Framework::STREAM_SEEK_SET);
+		}
 		m_files[id] = std::move(fileInfo);
 
 		maxFileId = std::max(maxFileId, id);

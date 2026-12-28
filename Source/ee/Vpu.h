@@ -10,9 +10,11 @@
 class CVif;
 class CGIF;
 class CINTC;
+struct CPlayExtensionAccess;
 
 class CVpu
 {
+	friend struct CPlayExtensionAccess;
 public:
 	enum
 	{

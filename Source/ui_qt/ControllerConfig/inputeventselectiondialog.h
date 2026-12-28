@@ -22,6 +22,7 @@ public:
 	~InputEventSelectionDialog();
 
 	void Setup(const char*, CInputBindingManager*, CInputProviderQtKey*, CInputProviderQtMouse*, uint32, PS2::CControllerInfo::BUTTON);
+	void SetupCombo(const char*, CInputBindingManager*, CInputProviderQtKey*, CInputProviderQtMouse*, uint32, uint32);
 
 protected:
 	void keyPressEvent(QKeyEvent*) Q_DECL_OVERRIDE;
@@ -45,7 +46,9 @@ private:
 	uint32 m_countdownRemain = 0;
 
 	uint32 m_padIndex = 0;
-	PS2::CControllerInfo::BUTTON m_button;
+	PS2::CControllerInfo::BUTTON m_button = PS2::CControllerInfo::MAX_BUTTONS;
+	bool m_isCombo = false;
+	uint32 m_comboIndex = 0;
 	QString m_buttonName;
 	CInputBindingManager* m_inputManager = nullptr;
 	CInputProviderQtKey* m_qtKeyInputProvider = nullptr;

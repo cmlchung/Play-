@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QAbstractTableModel>
+#include <string>
 #include "Types.h"
+#include "ControllerInfo.h"
 
 class CInputBindingManager;
 
@@ -11,6 +13,10 @@ class CInputBindingModel : public QAbstractTableModel
 public:
 	CInputBindingModel(QObject* parent, CInputBindingManager*, uint32 padIndex);
 	~CInputBindingModel() = default;
+
+	static PS2::CControllerInfo::BUTTON GetButtonForRow(uint32 row);
+	static uint32 GetComboForRow(uint32 comboRow);
+	static std::string GetButtonDisplayName(PS2::CControllerInfo::BUTTON button);
 
 	int rowCount(const QModelIndex& parent = QModelIndex()) const Q_DECL_OVERRIDE;
 	int columnCount(const QModelIndex& parent = QModelIndex()) const Q_DECL_OVERRIDE;

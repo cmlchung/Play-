@@ -12,6 +12,8 @@
 #endif
 
 #include <optional>
+#include <unordered_set>
+#include <vector>
 
 #include "../GenericMipsExecutor.h"
 
@@ -23,12 +25,22 @@ public:
 	using BlockFpUseAccurateAddSubSet = std::set<uint32>;
 	using BlockFpRoundingModeMap = std::map<uint32, Jitter::CJitter::ROUNDINGMODE>;
 
-	CEeExecutor(CMIPS&, uint8*);
+	CEeExecutor(CMIPS&, uint8*, uint8* fastMemBase = nullptr);
 	virtual ~CEeExecutor() = default;
+
+	int Execute(int) override;
 
 	void SetBlockFpRoundingModes(BlockFpRoundingModeMap);
 	void SetBlockFpUseAccurateAddSub(BlockFpUseAccurateAddSubSet);
 	void SetIdleLoopBlocks(IdleLoopBlockMap);
+	void SetFastMathEnabled(bool);
+
+	const BlockFpRoundingModeMap& GetBlockFpRoundingModes() const { return m_blockFpRoundingModes; }
+	const BlockFpUseAccurateAddSubSet& GetBlockFpUseAccurateAddSub() const { return m_blockFpUseAccurateAddSub; }
+	const IdleLoopBlockMap& GetIdleLoopBlocks() const { return m_idleLoopBlocks; }
+	bool IsFastMathEnabled() const { return m_fastMathEnabled; }
+	bool IsNakedBlocksEnabled() const { return m_useNakedBlocks; }
+	bool IsLeanEpilogEnabled() const { return m_useLeanEpilog; }
 
 	void AddExceptionHandler();
 	void RemoveExceptionHandler();
@@ -47,16 +59,30 @@ private:
 	IdleLoopBlockMap m_idleLoopBlocks;
 	BlockFpUseAccurateAddSubSet m_blockFpUseAccurateAddSub;
 	BlockFpRoundingModeMap m_blockFpRoundingModes;
+	bool m_fastMathEnabled = false;
 
 	uint8* m_ram = nullptr;
+	uint8* m_fastMemBase = nullptr;
+	bool m_useNakedBlocks = false;
+	bool m_useLeanEpilog = false;
 	size_t m_pageSize = 0;
 
+	std::unordered_set<uint32> m_noFastMemBlocks;
+	std::vector<uint32> m_pendingNoFastMemBlocks;
+
 	bool HandleAccessFault(intptr_t);
+	void FlushPendingNoFastMemBlocks();
 	void SetMemoryProtected(void*, size_t, bool);
 
 #if defined(_WIN32)
 	static LONG CALLBACK HandleException(_EXCEPTION_POINTERS*);
 	LONG HandleExceptionInternal(_EXCEPTION_POINTERS*);
+#if defined(_M_X64)
+	bool HandleFastMemFault(PCONTEXT, uintptr_t);
+	using NakedDispatcherFn = void (*)(void*, void*, void* const* const*, void*);
+	static NakedDispatcherFn GetNakedDispatcher();
+	static void* SlowLookupBlock(CEeExecutor*);
+#endif
 
 	LPVOID m_handler = NULL;
 #elif defined(__unix__) || defined(__ANDROID__)

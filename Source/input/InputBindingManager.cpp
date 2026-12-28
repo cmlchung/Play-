@@ -54,6 +54,26 @@ const char* CInputBindingManager::m_padPreferenceName[] =
 	"pad4"
 };
 
+static const CInputBindingManager::COMBO_BUTTON_INFO g_comboButtonInfo[CInputBindingManager::MAX_COMBO_BUTTONS] =
+{
+	{ "combo_square_cross",           "BUTTON_1 + BUTTON_4",              2, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::CROSS, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_square_triangle",        "BUTTON_3 + BUTTON_4",              2, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::TRIANGLE, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_square_circle",          "BUTTON_2 + BUTTON_4",              2, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::CIRCLE, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_cross_triangle",         "BUTTON_1 + BUTTON_3",              2, { PS2::CControllerInfo::CROSS, PS2::CControllerInfo::TRIANGLE, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_cross_circle",           "BUTTON_1 + BUTTON_2",              2, { PS2::CControllerInfo::CROSS, PS2::CControllerInfo::CIRCLE, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_triangle_circle",        "BUTTON_2 + BUTTON_3",              2, { PS2::CControllerInfo::TRIANGLE, PS2::CControllerInfo::CIRCLE, PS2::CControllerInfo::MAX_BUTTONS } },
+	{ "combo_square_cross_triangle",  "BUTTON_1 + BUTTON_3 + BUTTON_4",   3, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::CROSS, PS2::CControllerInfo::TRIANGLE } },
+	{ "combo_square_cross_circle",    "BUTTON_1 + BUTTON_2 + BUTTON_4",   3, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::CROSS, PS2::CControllerInfo::CIRCLE } },
+	{ "combo_square_triangle_circle", "BUTTON_2 + BUTTON_3 + BUTTON_4",   3, { PS2::CControllerInfo::SQUARE, PS2::CControllerInfo::TRIANGLE, PS2::CControllerInfo::CIRCLE } },
+	{ "combo_cross_triangle_circle",  "BUTTON_1 + BUTTON_2 + BUTTON_3",   3, { PS2::CControllerInfo::CROSS, PS2::CControllerInfo::TRIANGLE, PS2::CControllerInfo::CIRCLE } },
+};
+
+const CInputBindingManager::COMBO_BUTTON_INFO& CInputBindingManager::GetComboButtonInfo(uint32 comboIndex)
+{
+	assert(comboIndex < MAX_COMBO_BUTTONS);
+	return g_comboButtonInfo[comboIndex];
+}
+
 // clang-format on
 
 static bool TryParseDeviceId(const char* input, DeviceIdType& out)
@@ -120,8 +140,60 @@ bool CInputBindingManager::HasBindings() const
 			const auto& binding = m_bindings[pad][button];
 			if(binding) return true;
 		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			const auto& binding = m_comboBindings[pad][combo];
+			if(binding) return true;
+		}
 	}
 	return false;
+}
+
+bool CInputBindingManager::UsesOnlyProvider(uint32 padIndex, uint32 providerId) const
+{
+	if(padIndex >= MAX_PADS) return false;
+	bool hasAny = false;
+	for(unsigned int button = 0; button < PS2::CControllerInfo::MAX_BUTTONS; button++)
+	{
+		const auto& binding = m_bindings[padIndex][button];
+		if(!binding) continue;
+		hasAny = true;
+		if(!binding->UsesOnlyProvider(providerId)) return false;
+	}
+	for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+	{
+		const auto& binding = m_comboBindings[padIndex][combo];
+		if(!binding) continue;
+		hasAny = true;
+		if(!binding->UsesOnlyProvider(providerId)) return false;
+	}
+	return hasAny;
+}
+
+void CInputBindingManager::RegisterProviderAlias(uint32 legacyProviderId, uint32 targetProviderId)
+{
+	m_providerAliases[legacyProviderId] = targetProviderId;
+	for(unsigned int pad = 0; pad < MAX_PADS; pad++)
+	{
+		for(unsigned int button = 0; button < PS2::CControllerInfo::MAX_BUTTONS; button++)
+		{
+			if(m_bindings[pad][button])
+			{
+				m_bindings[pad][button]->RemapProvider(legacyProviderId, targetProviderId);
+			}
+		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			if(m_comboBindings[pad][combo])
+			{
+				m_comboBindings[pad][combo]->RemapProvider(legacyProviderId, targetProviderId);
+			}
+		}
+		if(m_motorBindings[pad])
+		{
+			m_motorBindings[pad]->RemapProvider(legacyProviderId, targetProviderId);
+		}
+	}
 }
 
 void CInputBindingManager::RegisterInputProvider(const ProviderPtr& provider)
@@ -187,6 +259,12 @@ void CInputBindingManager::OnInputEventReceived(const BINDINGTARGET& target, uin
 			}
 			binding->ProcessEvent(target, bindingValue);
 		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			auto binding = m_comboBindings[pad][combo];
+			if(!binding) continue;
+			binding->ProcessEvent(target, value);
+		}
 	}
 }
 
@@ -204,6 +282,13 @@ void CInputBindingManager::Reload()
 			{
 				RegisterBindingTargetPreference(*m_config, Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDINGTARGET2).c_str());
 			}
+			CPovHatBinding::RegisterPreferences(*m_config, prefBase.c_str());
+		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			auto prefBase = Framework::CConfig::MakePreferenceName(CONFIG_PREFIX, m_padPreferenceName[pad], g_comboButtonInfo[combo].configName);
+			m_config->RegisterPreferenceInteger(Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDING_TYPE).c_str(), BINDING_UNBOUND);
+			RegisterBindingTargetPreference(*m_config, Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDINGTARGET1).c_str());
 			CPovHatBinding::RegisterPreferences(*m_config, prefBase.c_str());
 		}
 		{
@@ -241,13 +326,51 @@ void CInputBindingManager::Reload()
 			if(binding)
 			{
 				binding->Load(*m_config, prefBase.c_str());
+				for(const auto& [legacyId, targetId] : m_providerAliases)
+				{
+					binding->RemapProvider(legacyId, targetId);
+				}
 			}
 			m_bindings[pad][button] = binding;
+		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			auto prefBase = Framework::CConfig::MakePreferenceName(CONFIG_PREFIX, m_padPreferenceName[pad], g_comboButtonInfo[combo].configName);
+			auto prefBindingType = Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDING_TYPE);
+			auto bindingType = static_cast<BINDINGTYPE>(m_config->GetPreferenceInteger(prefBindingType.c_str()));
+			BindingPtr binding;
+			switch(bindingType)
+			{
+			default:
+				assert(false);
+				[[fallthrough]];
+			case BINDING_UNBOUND:
+				break;
+			case BINDING_SIMPLE:
+				binding = std::make_shared<CSimpleBinding>();
+				break;
+			case BINDING_POVHAT:
+				binding = std::make_shared<CPovHatBinding>();
+				break;
+			}
+			if(binding)
+			{
+				binding->Load(*m_config, prefBase.c_str());
+				for(const auto& [legacyId, targetId] : m_providerAliases)
+				{
+					binding->RemapProvider(legacyId, targetId);
+				}
+			}
+			m_comboBindings[pad][combo] = binding;
 		}
 		{
 			auto binding = std::make_shared<CMotorBinding>(m_providers);
 			auto prefBase = Framework::CConfig::MakePreferenceName(CONFIG_PREFIX, m_padPreferenceName[pad], "motor");
 			binding->Load(*m_config, prefBase.c_str());
+			for(const auto& [legacyId, targetId] : m_providerAliases)
+			{
+				binding->RemapProvider(legacyId, targetId);
+			}
 			m_motorBindings[pad] = binding;
 		}
 	}
@@ -270,6 +393,21 @@ void CInputBindingManager::Save()
 			auto prefBase = Framework::CConfig::MakePreferenceName(CONFIG_PREFIX, m_padPreferenceName[pad], PS2::CControllerInfo::m_buttonName[button]);
 			auto prefBindingType = Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDING_TYPE);
 			const auto& binding = m_bindings[pad][button];
+			if(binding)
+			{
+				m_config->SetPreferenceInteger(prefBindingType.c_str(), binding->GetBindingType());
+				binding->Save(*m_config, prefBase.c_str());
+			}
+			else
+			{
+				m_config->SetPreferenceInteger(prefBindingType.c_str(), BINDING_UNBOUND);
+			}
+		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			auto prefBase = Framework::CConfig::MakePreferenceName(CONFIG_PREFIX, m_padPreferenceName[pad], g_comboButtonInfo[combo].configName);
+			auto prefBindingType = Framework::CConfig::MakePreferenceName(prefBase, CONFIG_BINDING_TYPE);
+			const auto& binding = m_comboBindings[pad][combo];
 			if(binding)
 			{
 				m_config->SetPreferenceInteger(prefBindingType.c_str(), binding->GetBindingType());
@@ -357,6 +495,12 @@ void CInputBindingManager::ResetBindingValues()
 			if(!binding) continue;
 			binding->SetValue(m_buttonDefaultValue[button]);
 		}
+		for(unsigned int combo = 0; combo < MAX_COMBO_BUTTONS; combo++)
+		{
+			const auto& binding = m_comboBindings[pad][combo];
+			if(!binding) continue;
+			binding->SetValue(0);
+		}
 	}
 }
 
@@ -396,6 +540,42 @@ void CInputBindingManager::ResetBinding(uint32 pad, PS2::CControllerInfo::BUTTON
 	m_bindings[pad][button].reset();
 }
 
+const CInputBindingManager::CBinding* CInputBindingManager::GetComboBinding(uint32 pad, uint32 comboIndex) const
+{
+	if((pad >= MAX_PADS) || (comboIndex >= MAX_COMBO_BUTTONS))
+	{
+		throw std::exception();
+	}
+	return m_comboBindings[pad][comboIndex].get();
+}
+
+void CInputBindingManager::SetComboSimpleBinding(uint32 pad, uint32 comboIndex, const BINDINGTARGET& binding)
+{
+	if((pad >= MAX_PADS) || (comboIndex >= MAX_COMBO_BUTTONS))
+	{
+		throw std::exception();
+	}
+	m_comboBindings[pad][comboIndex] = std::make_shared<CSimpleBinding>(binding);
+}
+
+void CInputBindingManager::SetComboPovHatBinding(uint32 pad, uint32 comboIndex, const BINDINGTARGET& binding, uint32 refValue)
+{
+	if((pad >= MAX_PADS) || (comboIndex >= MAX_COMBO_BUTTONS))
+	{
+		throw std::exception();
+	}
+	m_comboBindings[pad][comboIndex] = std::make_shared<CPovHatBinding>(binding, refValue);
+}
+
+void CInputBindingManager::ResetComboBinding(uint32 pad, uint32 comboIndex)
+{
+	if((pad >= MAX_PADS) || (comboIndex >= MAX_COMBO_BUTTONS))
+	{
+		throw std::exception();
+	}
+	m_comboBindings[pad][comboIndex].reset();
+}
+
 ////////////////////////////////////////////////
 // SimpleBinding
 ////////////////////////////////////////////////
@@ -408,7 +588,13 @@ CInputBindingManager::CSimpleBinding::CSimpleBinding(const BINDINGTARGET& bindin
 void CInputBindingManager::CSimpleBinding::ProcessEvent(const BINDINGTARGET& target, uint32 value)
 {
 	if(m_binding != target) return;
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	bool pressed = (value != 0);
+	if(pressed != m_lastPolledPressed)
+	{
+		m_sawOpposite = true;
+	}
 }
 
 CInputBindingManager::BINDINGTYPE CInputBindingManager::CSimpleBinding::GetBindingType() const
@@ -423,12 +609,34 @@ const char* CInputBindingManager::CSimpleBinding::GetBindingTypeName() const
 
 uint32 CInputBindingManager::CSimpleBinding::GetValue() const
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	return m_value;
+}
+
+uint32 CInputBindingManager::CSimpleBinding::PollValue(bool isAxis) const
+{
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	if(isAxis)
+	{
+		return m_value;
+	}
+	bool live = (m_value != 0);
+	bool out = live;
+	if((live == m_lastPolledPressed) && m_sawOpposite)
+	{
+		out = !m_lastPolledPressed;
+	}
+	m_lastPolledPressed = out;
+	m_sawOpposite = false;
+	return out ? 1 : 0;
 }
 
 void CInputBindingManager::CSimpleBinding::SetValue(uint32 value)
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	m_lastPolledPressed = (value != 0);
+	m_sawOpposite = false;
 }
 
 std::string CInputBindingManager::CSimpleBinding::GetDescription(CInputBindingManager* bindingManager) const
@@ -446,6 +654,19 @@ void CInputBindingManager::CSimpleBinding::Load(Framework::CConfig& config, cons
 {
 	auto prefBase = Framework::CConfig::MakePreferenceName(buttonBase, CONFIG_BINDINGTARGET1);
 	m_binding = LoadBindingTargetPreference(config, prefBase.c_str());
+}
+
+void CInputBindingManager::CSimpleBinding::RemapProvider(uint32 fromProviderId, uint32 toProviderId)
+{
+	if(m_binding.providerId == fromProviderId)
+	{
+		m_binding.providerId = toProviderId;
+	}
+}
+
+bool CInputBindingManager::CSimpleBinding::UsesOnlyProvider(uint32 providerId) const
+{
+	return m_binding.providerId == providerId;
 }
 
 ////////////////////////////////////////////////
@@ -494,7 +715,13 @@ void CInputBindingManager::CPovHatBinding::Load(Framework::CConfig& config, cons
 void CInputBindingManager::CPovHatBinding::ProcessEvent(const BINDINGTARGET& target, uint32 value)
 {
 	if(m_binding != target) return;
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	m_value = value;
+	bool pressed = IsPressedForValue(value);
+	if(pressed != m_lastPolledPressed)
+	{
+		m_sawOpposite = true;
+	}
 }
 
 std::string CInputBindingManager::CPovHatBinding::GetDescription(CInputBindingManager* inputBindingManager) const
@@ -504,33 +731,54 @@ std::string CInputBindingManager::CPovHatBinding::GetDescription(CInputBindingMa
 	                     m_refValue);
 }
 
+bool CInputBindingManager::CPovHatBinding::IsPressedForValue(uint32 value) const
+{
+	if(value >= BINDINGTARGET::POVHAT_MAX) return false;
+	int32 normalizedRefValue = (m_refValue * 360) / BINDINGTARGET::POVHAT_MAX;
+	int32 normalizedValue = (value * 360) / BINDINGTARGET::POVHAT_MAX;
+	return GetShortestDistanceBetweenAngles(normalizedValue, normalizedRefValue) <= 45;
+}
+
 uint32 CInputBindingManager::CPovHatBinding::GetValue() const
 {
-	if(m_value >= BINDINGTARGET::POVHAT_MAX) return 0;
-	int32 normalizedRefValue = (m_refValue * 360) / BINDINGTARGET::POVHAT_MAX;
-	int32 normalizedValue = (m_value * 360) / BINDINGTARGET::POVHAT_MAX;
-	if(GetShortestDistanceBetweenAngles(normalizedValue, normalizedRefValue) <= 45)
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	return IsPressedForValue(m_value) ? 1 : 0;
+}
+
+uint32 CInputBindingManager::CPovHatBinding::PollValue(bool isAxis) const
+{
+	std::lock_guard<std::mutex> lock(m_stateMutex);
+	bool live = IsPressedForValue(m_value);
+	if(isAxis)
 	{
-		return 1;
+		return live ? 1 : 0;
 	}
-	else
+	bool out = live;
+	if((live == m_lastPolledPressed) && m_sawOpposite)
 	{
-		return 0;
+		out = !m_lastPolledPressed;
 	}
+	m_lastPolledPressed = out;
+	m_sawOpposite = false;
+	return out ? 1 : 0;
 }
 
 void CInputBindingManager::CPovHatBinding::SetValue(uint32 value)
 {
+	std::lock_guard<std::mutex> lock(m_stateMutex);
 	if(value == 0)
 	{
 		//Using POVHAT_MAX will make GetValue return 0
 		m_value = BINDINGTARGET::POVHAT_MAX;
+		m_lastPolledPressed = false;
 	}
 	else
 	{
 		//Using refValue will make GetValue return 1
 		m_value = m_refValue;
+		m_lastPolledPressed = true;
 	}
+	m_sawOpposite = false;
 }
 
 int32 CInputBindingManager::CPovHatBinding::GetShortestDistanceBetweenAngles(int32 angle1, int32 angle2)
@@ -545,6 +793,19 @@ int32 CInputBindingManager::CPovHatBinding::GetShortestDistanceBetweenAngles(int
 		angle = 360 - angle;
 	}
 	return angle;
+}
+
+void CInputBindingManager::CPovHatBinding::RemapProvider(uint32 fromProviderId, uint32 toProviderId)
+{
+	if(m_binding.providerId == fromProviderId)
+	{
+		m_binding.providerId = toProviderId;
+	}
+}
+
+bool CInputBindingManager::CPovHatBinding::UsesOnlyProvider(uint32 providerId) const
+{
+	return m_binding.providerId == providerId;
 }
 
 ////////////////////////////////////////////////
@@ -625,6 +886,23 @@ void CInputBindingManager::CSimulatedAxisBinding::Load(Framework::CConfig& confi
 	m_key2Binding = LoadBindingTargetPreference(config, key2PrefBase.c_str());
 }
 
+void CInputBindingManager::CSimulatedAxisBinding::RemapProvider(uint32 fromProviderId, uint32 toProviderId)
+{
+	if(m_key1Binding.providerId == fromProviderId)
+	{
+		m_key1Binding.providerId = toProviderId;
+	}
+	if(m_key2Binding.providerId == fromProviderId)
+	{
+		m_key2Binding.providerId = toProviderId;
+	}
+}
+
+bool CInputBindingManager::CSimulatedAxisBinding::UsesOnlyProvider(uint32 providerId) const
+{
+	return (m_key1Binding.providerId == providerId) && (m_key2Binding.providerId == providerId);
+}
+
 ////////////////////////////////////////////////
 // CMotorBinding, Specialised binding that can communicate back to a provider
 ////////////////////////////////////////////////
@@ -694,6 +972,14 @@ void CInputBindingManager::CMotorBinding::Load(Framework::CConfig& config, const
 {
 	auto prefBase = Framework::CConfig::MakePreferenceName(buttonBase, CONFIG_BINDINGTARGET1);
 	m_binding = LoadBindingTargetPreference(config, prefBase.c_str());
+}
+
+void CInputBindingManager::CMotorBinding::RemapProvider(uint32 fromProviderId, uint32 toProviderId)
+{
+	if(m_binding.providerId == fromProviderId)
+	{
+		m_binding.providerId = toProviderId;
+	}
 }
 
 void CInputBindingManager::CMotorBinding::ThreadProc()

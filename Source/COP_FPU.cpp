@@ -241,6 +241,14 @@ void CCOP_FPU::BC1TL()
 	BranchLikely(Jitter::CONDITION_NE);
 }
 
+void CCOP_FPU::EmitFpClampS()
+{
+	if((m_compileHints & CMA_EE::COMPILEHINT_FPU_NO_CLAMP) == 0)
+	{
+		m_codeGen->FP_ClampS();
+	}
+}
+
 //////////////////////////////////////////////////
 //Single Precision Floating Point Opcodes
 //////////////////////////////////////////////////
@@ -258,9 +266,9 @@ void CCOP_FPU::ADD_S()
 	else
 	{
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_AddS();
 		m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 	}
@@ -281,9 +289,9 @@ void CCOP_FPU::SUB_S()
 	else
 	{
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_SubS();
 		m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 	}
@@ -293,9 +301,9 @@ void CCOP_FPU::SUB_S()
 void CCOP_FPU::MUL_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 }
@@ -314,9 +322,9 @@ void CCOP_FPU::DIV_S()
 	m_codeGen->Else();
 	{
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_DivS();
 		m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 	}
@@ -327,7 +335,7 @@ void CCOP_FPU::DIV_S()
 void CCOP_FPU::SQRT_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_AbsS();
 	m_codeGen->FP_SqrtS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
@@ -378,9 +386,9 @@ void CCOP_FPU::RSQRT_S()
 	m_codeGen->Else();
 	{
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-		m_codeGen->FP_ClampS();
+		EmitFpClampS();
 		m_codeGen->FP_RsqrtS();
 		m_codeGen->FP_MulS();
 		m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
@@ -392,9 +400,9 @@ void CCOP_FPU::RSQRT_S()
 void CCOP_FPU::ADDA_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_AddS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1A));
 }
@@ -403,9 +411,9 @@ void CCOP_FPU::ADDA_S()
 void CCOP_FPU::SUBA_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_SubS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1A));
 }
@@ -414,9 +422,9 @@ void CCOP_FPU::SUBA_S()
 void CCOP_FPU::MULA_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1A));
 }
@@ -425,11 +433,11 @@ void CCOP_FPU::MULA_S()
 void CCOP_FPU::MADD_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1A));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_AddS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
@@ -439,11 +447,11 @@ void CCOP_FPU::MADD_S()
 void CCOP_FPU::MSUB_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1A));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_SubS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
@@ -453,11 +461,11 @@ void CCOP_FPU::MSUB_S()
 void CCOP_FPU::MADDA_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1A));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_AddS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1A));
@@ -467,11 +475,11 @@ void CCOP_FPU::MADDA_S()
 void CCOP_FPU::MSUBA_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1A));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MulS();
 	m_codeGen->FP_SubS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1A));
@@ -491,9 +499,9 @@ void CCOP_FPU::CVT_W_S()
 void CCOP_FPU::MAX_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MaxS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 }
@@ -502,9 +510,9 @@ void CCOP_FPU::MAX_S()
 void CCOP_FPU::MIN_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 	m_codeGen->FP_MinS();
 	m_codeGen->FP_PullRel32(offsetof(CMIPS, m_State.nCOP1[m_fd]));
 }
@@ -520,10 +528,10 @@ void CCOP_FPU::C_F_S()
 void CCOP_FPU::C_EQ_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_CmpS(Jitter::CONDITION_EQ);
 
@@ -534,10 +542,10 @@ void CCOP_FPU::C_EQ_S()
 void CCOP_FPU::C_LT_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_CmpS(Jitter::CONDITION_BL);
 
@@ -548,10 +556,10 @@ void CCOP_FPU::C_LT_S()
 void CCOP_FPU::C_LE_S()
 {
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_fs]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_PushRel32(offsetof(CMIPS, m_State.nCOP1[m_ft]));
-	m_codeGen->FP_ClampS();
+	EmitFpClampS();
 
 	m_codeGen->FP_CmpS(Jitter::CONDITION_BE);
 
@@ -577,6 +585,14 @@ void CCOP_FPU::CVT_S_W()
 //31
 void CCOP_FPU::LWC1()
 {
+	if(UseFastMem())
+	{
+		ComputeFastMemRefIdx(4);
+		m_codeGen->LoadFromRefIdx(1);
+		m_codeGen->PullRel(offsetof(CMIPS, m_State.nCOP1[m_ft]));
+		return;
+	}
+
 	bool usePageLookup = (m_pCtx->m_pageLookup != nullptr);
 
 	if(usePageLookup)
@@ -616,6 +632,14 @@ void CCOP_FPU::LWC1()
 //39
 void CCOP_FPU::SWC1()
 {
+	if(UseFastMem())
+	{
+		ComputeFastMemRefIdx(4);
+		m_codeGen->PushRel(offsetof(CMIPS, m_State.nCOP1[m_ft]));
+		m_codeGen->StoreAtRefIdx(1);
+		return;
+	}
+
 	bool usePageLookup = (m_pCtx->m_pageLookup != nullptr);
 
 	if(usePageLookup)

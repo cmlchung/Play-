@@ -8,6 +8,7 @@ namespace GSH_Vulkan
 	{
 	public:
 		virtual ~IFrameCommandBufferWriter() = default;
+		virtual void OnBeginFrame() {}
 		virtual void PreFlushFrameCommandBuffer() = 0;
 		virtual void PostFlushFrameCommandBuffer() = 0;
 	};

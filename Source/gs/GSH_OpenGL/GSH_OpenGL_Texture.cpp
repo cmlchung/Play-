@@ -39,10 +39,10 @@ void CGSH_OpenGL::SetupTextureUpdaters()
 	}
 
 	m_textureUpdater[PSMCT32] = &CGSH_OpenGL::TexUpdater_Psm32;
-	m_textureUpdater[PSMCT24] = &CGSH_OpenGL::TexUpdater_Psm32;
+	m_textureUpdater[PSMCT24] = &CGSH_OpenGL::TexUpdater_Psm24;
 	m_textureUpdater[PSMCT16] = &CGSH_OpenGL::TexUpdater_Psm16<CGsPixelFormats::CPixelIndexorPSMCT16>;
 	m_textureUpdater[PSMCT32_UNK] = &CGSH_OpenGL::TexUpdater_Psm32;
-	m_textureUpdater[PSMCT24_UNK] = &CGSH_OpenGL::TexUpdater_Psm32;
+	m_textureUpdater[PSMCT24_UNK] = &CGSH_OpenGL::TexUpdater_Psm24;
 	m_textureUpdater[PSMCT16S] = &CGSH_OpenGL::TexUpdater_Psm16<CGsPixelFormats::CPixelIndexorPSMCT16S>;
 
 	if(canUseSimd48Updaters)
@@ -166,7 +166,7 @@ CGSH_OpenGL::TEXTURE_INFO CGSH_OpenGL::SearchTextureFramebuffer(const TEX0& tex0
 		CommitFramebufferDirtyPages(framebuffer, 0, tex0.GetHeight());
 		if(m_multisampleEnabled)
 		{
-			ResolveFramebufferMultisample(framebuffer, m_fbScale);
+			ResolveFramebufferMultisample(framebuffer);
 		}
 
 		float scaleRatioX = static_cast<float>(tex0.GetWidth()) / static_cast<float>(framebuffer->m_width);
@@ -205,8 +205,11 @@ CGSH_OpenGL::TEXTURE_INFO CGSH_OpenGL::PrepareTexture(const TEX0& tex0)
 
 		{
 			auto textureHandle = Framework::OpenGl::CTexture::Create();
+			glActiveTexture(GL_TEXTURE0);
 			glBindTexture(GL_TEXTURE_2D, textureHandle);
 			glTexStorage2D(GL_TEXTURE_2D, 1, texFormat.internalFormat, texWidth, texHeight);
+			m_boundTexture0 = textureHandle;
+			m_boundTex0SwizzleValid = false;
 			CHECKGLERROR();
 			m_textureCache.Insert(tex0, std::move(textureHandle));
 		}
@@ -217,37 +220,49 @@ CGSH_OpenGL::TEXTURE_INFO CGSH_OpenGL::PrepareTexture(const TEX0& tex0)
 
 	texInfo.textureHandle = texture->m_textureHandle;
 
-	glBindTexture(GL_TEXTURE_2D, texture->m_textureHandle);
 	auto& cachedArea = texture->m_cachedArea;
-	auto texturePageSize = CGsPixelFormats::GetPsmPageSize(tex0.nPsm);
-	auto areaRect = cachedArea.GetAreaPageRect();
-
-	while(cachedArea.HasDirtyPages())
+	if(cachedArea.HasDirtyPages())
 	{
-		auto dirtyRect = cachedArea.GetDirtyPageRect();
-		assert((dirtyRect.width != 0) && (dirtyRect.height != 0));
-		cachedArea.ClearDirtyPages(dirtyRect);
+		if(m_boundTexture0 != texture->m_textureHandle)
+		{
+			glActiveTexture(GL_TEXTURE0);
+			glBindTexture(GL_TEXTURE_2D, texture->m_textureHandle);
+			m_boundTexture0 = texture->m_textureHandle;
+			m_boundTex0SwizzleValid = false;
+		}
+		else
+		{
+			glActiveTexture(GL_TEXTURE0);
+		}
+		auto texturePageSize = CGsPixelFormats::GetPsmPageSize(tex0.nPsm);
 
-		uint32 texX = dirtyRect.x * texturePageSize.first;
-		uint32 texY = dirtyRect.y * texturePageSize.second;
-		uint32 texWidth = dirtyRect.width * texturePageSize.first;
-		uint32 texHeight = dirtyRect.height * texturePageSize.second;
-		if(texX >= tex0.GetWidth()) continue;
-		if(texY >= tex0.GetHeight()) continue;
-		//assert(texX < tex0.GetWidth());
-		//assert(texY < tex0.GetHeight());
-		if((texX + texWidth) > tex0.GetWidth())
+		while(cachedArea.HasDirtyPages())
 		{
-			texWidth = tex0.GetWidth() - texX;
+			auto dirtyRect = cachedArea.GetDirtyPageRect();
+			assert((dirtyRect.width != 0) && (dirtyRect.height != 0));
+			cachedArea.ClearDirtyPages(dirtyRect);
+
+			uint32 texX = dirtyRect.x * texturePageSize.first;
+			uint32 texY = dirtyRect.y * texturePageSize.second;
+			uint32 texWidth = dirtyRect.width * texturePageSize.first;
+			uint32 texHeight = dirtyRect.height * texturePageSize.second;
+			if(texX >= tex0.GetWidth()) continue;
+			if(texY >= tex0.GetHeight()) continue;
+			//assert(texX < tex0.GetWidth());
+			//assert(texY < tex0.GetHeight());
+			if((texX + texWidth) > tex0.GetWidth())
+			{
+				texWidth = tex0.GetWidth() - texX;
+			}
+			if((texY + texHeight) > tex0.GetHeight())
+			{
+				texHeight = tex0.GetHeight() - texY;
+			}
+			((this)->*(m_textureUpdater[tex0.nPsm]))(tex0.GetBufPtr(), tex0.nBufWidth, texX, texY, texWidth, texHeight);
 		}
-		if((texY + texHeight) > tex0.GetHeight())
-		{
-			texHeight = tex0.GetHeight() - texY;
-		}
-		((this)->*(m_textureUpdater[tex0.nPsm]))(tex0.GetBufPtr(), tex0.nBufWidth, texX, texY, texWidth, texHeight);
+
+		cachedArea.ClearDirtyPages();
 	}
-
-	cachedArea.ClearDirtyPages();
 
 	return texInfo;
 }
@@ -271,8 +286,14 @@ GLuint CGSH_OpenGL::PreparePalette(const TEX0& tex0)
 	}
 
 	glGenTextures(1, &textureHandle);
+	glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, textureHandle);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, entryCount, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, convertedClut.data());
+	m_boundTexture1 = textureHandle;
 
 	PalCache_Insert(tex0, convertedClut.data(), textureHandle);
 
@@ -314,6 +335,26 @@ void CGSH_OpenGL::TexUpdater_Psm32(uint32 bufPtr, uint32 bufWidth, unsigned int 
 		for(unsigned int x = 0; x < texWidth; x++)
 		{
 			dst[x] = indexor.GetPixel(texX + x, texY + y);
+		}
+
+		dst += texWidth;
+	}
+
+	glTexSubImage2D(GL_TEXTURE_2D, 0, texX, texY, texWidth, texHeight, GL_RGBA, GL_UNSIGNED_BYTE, m_pCvtBuffer);
+	CHECKGLERROR();
+}
+
+void CGSH_OpenGL::TexUpdater_Psm24(uint32 bufPtr, uint32 bufWidth, unsigned int texX, unsigned int texY, unsigned int texWidth, unsigned int texHeight)
+{
+	CGsPixelFormats::CPixelIndexorPSMCT32 indexor(m_pRAM, bufPtr, bufWidth);
+
+	uint32* dst = reinterpret_cast<uint32*>(m_pCvtBuffer);
+	for(unsigned int y = 0; y < texHeight; y++)
+	{
+		for(unsigned int x = 0; x < texWidth; x++)
+		{
+			// Mask off upper 8 bits: PSMCT24 has no alpha channel, so upper byte may hold unrelated PSMT8H/PSMT8 data
+			dst[x] = indexor.GetPixel(texX + x, texY + y) & 0x00FFFFFF;
 		}
 
 		dst += texWidth;

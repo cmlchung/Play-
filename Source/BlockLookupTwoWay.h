@@ -16,6 +16,8 @@ public:
 		assert(m_subTableCount != 0);
 		m_blockTable = new BlockType*[m_subTableCount];
 		memset(m_blockTable, 0, sizeof(BlockType*) * m_subTableCount);
+		m_codeTable = new void**[m_subTableCount];
+		memset(m_codeTable, 0, sizeof(void**) * m_subTableCount);
 	}
 
 	~BlockLookupTwoWay()
@@ -27,8 +29,14 @@ public:
 			{
 				delete[] subTable;
 			}
+			auto codeSubTable = m_codeTable[i];
+			if(codeSubTable)
+			{
+				delete[] codeSubTable;
+			}
 		}
 		delete[] m_blockTable;
+		delete[] m_codeTable;
 	}
 
 	void Clear()
@@ -41,6 +49,12 @@ public:
 				delete[] subTable;
 				m_blockTable[i] = nullptr;
 			}
+			auto codeSubTable = m_codeTable[i];
+			if(codeSubTable)
+			{
+				delete[] codeSubTable;
+				m_codeTable[i] = nullptr;
+			}
 		}
 	}
 
@@ -51,6 +65,7 @@ public:
 		uint32 loAddress = address & SUBTABLE_MASK;
 		assert(hiAddress < m_subTableCount);
 		auto& subTable = m_blockTable[hiAddress];
+		auto& codeSubTable = m_codeTable[hiAddress];
 		if(!subTable)
 		{
 			const uint32 subTableSize = SUBTABLE_SIZE / INSTRUCTION_SIZE;
@@ -59,9 +74,12 @@ public:
 			{
 				subTable[i] = m_emptyBlock;
 			}
+			codeSubTable = new void*[subTableSize];
+			memset(codeSubTable, 0, sizeof(void*) * subTableSize);
 		}
 		assert(subTable[loAddress / INSTRUCTION_SIZE] == m_emptyBlock);
 		subTable[loAddress / INSTRUCTION_SIZE] = block;
+		codeSubTable[loAddress / INSTRUCTION_SIZE] = block->GetCode();
 	}
 
 	void DeleteBlock(BlockType block)
@@ -71,9 +89,19 @@ public:
 		uint32 loAddress = address & SUBTABLE_MASK;
 		assert(hiAddress < m_subTableCount);
 		auto& subTable = m_blockTable[hiAddress];
+		auto& codeSubTable = m_codeTable[hiAddress];
 		assert(subTable);
 		assert(subTable[loAddress / INSTRUCTION_SIZE] != m_emptyBlock);
 		subTable[loAddress / INSTRUCTION_SIZE] = m_emptyBlock;
+		if(codeSubTable)
+		{
+			codeSubTable[loAddress / INSTRUCTION_SIZE] = nullptr;
+		}
+	}
+
+	void* const* const* GetCodeTable() const
+	{
+		return m_codeTable;
 	}
 
 	BlockType FindBlockAt(uint32 address) const
@@ -98,5 +126,6 @@ private:
 
 	BlockType m_emptyBlock = nullptr;
 	BlockType** m_blockTable = nullptr;
+	void*** m_codeTable = nullptr;
 	uint32 m_subTableCount = 0;
 };

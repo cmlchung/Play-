@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <cmath>
 #include "MemStream.h"
 #include "make_unique.h"
 #include "xml/Writer.h"
@@ -35,21 +36,138 @@ static_assert(com_virtualapplications_play_InputManagerConstants_MAX == PS2::CCo
 
 extern CPS2VM* g_virtualMachine;
 
+void CInputManager::UpdateDpadState(CPH_Generic* genericPad)
+{
+	const uint32 combined = m_rawButtonMask | m_stickDirMask;
+	genericPad->SetButtonState(PS2::CControllerInfo::DPAD_UP,    (combined & (1u << PS2::CControllerInfo::DPAD_UP)) != 0);
+	genericPad->SetButtonState(PS2::CControllerInfo::DPAD_DOWN,  (combined & (1u << PS2::CControllerInfo::DPAD_DOWN)) != 0);
+	genericPad->SetButtonState(PS2::CControllerInfo::DPAD_LEFT,  (combined & (1u << PS2::CControllerInfo::DPAD_LEFT)) != 0);
+	genericPad->SetButtonState(PS2::CControllerInfo::DPAD_RIGHT, (combined & (1u << PS2::CControllerInfo::DPAD_RIGHT)) != 0);
+}
+
 void CInputManager::SetButtonState(int buttonId, bool pressed)
 {
 	auto padHandler = g_virtualMachine->GetPadHandler();
-	if(padHandler)
+	if(!padHandler) return;
+	auto genericPad = static_cast<CPH_Generic*>(padHandler);
+
+	if(buttonId < 0 || buttonId >= PS2::CControllerInfo::MAX_BUTTONS)
 	{
-		static_cast<CPH_Generic*>(padHandler)->SetButtonState(buttonId, pressed);
+		return;
+	}
+
+	switch(buttonId)
+	{
+	case PS2::CControllerInfo::DPAD_UP:
+	case PS2::CControllerInfo::DPAD_DOWN:
+	case PS2::CControllerInfo::DPAD_LEFT:
+	case PS2::CControllerInfo::DPAD_RIGHT:
+	{
+		std::lock_guard<std::mutex> lock(m_buttonMutex);
+		const uint32 bit = (1u << buttonId);
+		if(pressed)
+		{
+			m_rawButtonMask |= bit;
+		}
+		else
+		{
+			m_rawButtonMask &= ~bit;
+		}
+		UpdateDpadState(genericPad);
+		break;
+	}
+	case PS2::CControllerInfo::SQUARE:
+	case PS2::CControllerInfo::TRIANGLE:
+	case PS2::CControllerInfo::CIRCLE:
+	case PS2::CControllerInfo::CROSS:
+	case PS2::CControllerInfo::R1:
+	case PS2::CControllerInfo::R2:
+	case PS2::CControllerInfo::L2:
+	{
+		std::lock_guard<std::mutex> lock(m_buttonMutex);
+		const uint32 bit = (1u << buttonId);
+		if(pressed)
+		{
+			m_rawButtonMask |= bit;
+		}
+		else
+		{
+			m_rawButtonMask &= ~bit;
+		}
+
+		const bool rawSquare   = (m_rawButtonMask & (1u << PS2::CControllerInfo::SQUARE)) != 0;
+		const bool rawTriangle = (m_rawButtonMask & (1u << PS2::CControllerInfo::TRIANGLE)) != 0;
+		const bool rawCircle   = (m_rawButtonMask & (1u << PS2::CControllerInfo::CIRCLE)) != 0;
+		const bool rawCross    = (m_rawButtonMask & (1u << PS2::CControllerInfo::CROSS)) != 0;
+		const bool rawR1       = (m_rawButtonMask & (1u << PS2::CControllerInfo::R1)) != 0;
+		const bool rawR2       = (m_rawButtonMask & (1u << PS2::CControllerInfo::R2)) != 0;
+		const bool rawL2       = (m_rawButtonMask & (1u << PS2::CControllerInfo::L2)) != 0;
+
+		// GSD Android mapping (JVS default: CROSS=Btn1 Beam, CIRCLE=Btn2 Melee, TRIANGLE=Btn3 Jump, SQUARE=Btn4 Target Lock):
+		//   Square   -> Btn 1 (Beam / Replay Restart)
+		//   Triangle -> Btn 2 (Melee)
+		//   Cross    -> Btn 3 (Jump / Replay Pause)
+		//   Circle   -> Btn 4 (Target Lock)
+		//   R1       -> Btn 1 + Btn 2
+		//   R2       -> Btn 2 + Btn 3
+		//   L2       -> Btn 1 + Btn 3
+		genericPad->SetButtonState(PS2::CControllerInfo::CROSS,    rawSquare || rawR1 || rawL2);
+		genericPad->SetButtonState(PS2::CControllerInfo::CIRCLE,   rawTriangle || rawR1 || rawR2);
+		genericPad->SetButtonState(PS2::CControllerInfo::TRIANGLE, rawCross || rawR2 || rawL2);
+		genericPad->SetButtonState(PS2::CControllerInfo::SQUARE,   rawCircle);
+		break;
+	}
+	default:
+		genericPad->SetButtonState(buttonId, pressed);
+		break;
 	}
 }
 
 void CInputManager::SetAxisState(int buttonId, float value)
 {
 	auto padHandler = g_virtualMachine->GetPadHandler();
-	if(padHandler)
+	if(!padHandler) return;
+	auto genericPad = static_cast<CPH_Generic*>(padHandler);
+
+	genericPad->SetAxisState(buttonId, value);
+
+	if(buttonId == PS2::CControllerInfo::ANALOG_LEFT_X || buttonId == PS2::CControllerInfo::ANALOG_LEFT_Y)
 	{
-		static_cast<CPH_Generic*>(padHandler)->SetAxisState(buttonId, value);
+		std::lock_guard<std::mutex> lock(m_buttonMutex);
+		if(buttonId == PS2::CControllerInfo::ANALOG_LEFT_X)
+		{
+			m_leftStickX = value;
+		}
+		else
+		{
+			m_leftStickY = value;
+		}
+
+		static constexpr float DEADZONE = 0.25f;
+		static constexpr float SECTOR_TAN = 0.41421356f; // tan(22.5 deg) for equal 8-way sectors
+
+		uint32 dirMask = 0;
+		const float x = m_leftStickX;
+		const float y = m_leftStickY;
+		if((x * x + y * y) >= (DEADZONE * DEADZONE))
+		{
+			const float ax = std::fabs(x);
+			const float ay = std::fabs(y);
+			if(ax > ay * SECTOR_TAN)
+			{
+				dirMask |= (x < 0.0f) ? (1u << PS2::CControllerInfo::DPAD_LEFT) : (1u << PS2::CControllerInfo::DPAD_RIGHT);
+			}
+			if(ay > ax * SECTOR_TAN)
+			{
+				dirMask |= (y < 0.0f) ? (1u << PS2::CControllerInfo::DPAD_UP) : (1u << PS2::CControllerInfo::DPAD_DOWN);
+			}
+		}
+
+		if(dirMask != m_stickDirMask)
+		{
+			m_stickDirMask = dirMask;
+			UpdateDpadState(genericPad);
+		}
 	}
 }
 

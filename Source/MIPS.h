@@ -170,6 +170,7 @@ public:
 
 	void* m_vuMem = nullptr;
 	void** m_pageLookup = nullptr;
+	uint8* m_fastMemBase = nullptr;
 
 	std::function<void(CMIPS*)> m_emptyBlockHandler;
 

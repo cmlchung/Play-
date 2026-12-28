@@ -18,11 +18,42 @@ project.ext {
 	signingEnabled = project.hasProperty("PLAY_RELEASE_STORE_FILE")
 	git = Grgit.open(currentDir: project.rootDir)
 	gitVersionCode = git.tag.list().size()
-	gitVersionName = "${git.describe()}"
+	gitVersionName = "${git.describe()}".replaceFirst(/^v/, "")
+
+	localProps = new Properties()
+	localPropsFile = file("local.properties")
+	if(localPropsFile.exists()) {
+		localPropsFile.withInputStream { localProps.load(it) }
+	}
+	lobbyServerUrl = (project.findProperty("GSD_LOBBY_SERVER_URL")
+			?: localProps.getProperty("GSD_LOBBY_SERVER_URL")
+			?: System.getenv("SERVER_URL")
+			?: "").toString()
+	lobbySecret = (project.findProperty("GSD_LOBBY_SECRET")
+			?: localProps.getProperty("GSD_LOBBY_SECRET")
+			?: System.getenv("LOBBY_SECRET")
+			?: "").toString()
+	playExtDir = (project.findProperty("PLAY_EXT_DIR")
+			?: localProps.getProperty("PLAY_EXT_DIR")
+			?: System.getenv("PLAY_EXT_DIR")
+			?: "").toString()
+	playExtLib = (project.findProperty("PLAY_EXT_LIB")
+			?: localProps.getProperty("PLAY_EXT_LIB")
+			?: System.getenv("PLAY_EXT_LIB")
+			?: "").toString()
+	lobbyClientDir = file(project.findProperty("LOBBY_CLIENT_DIR") ?: "../deps/gsd-lobby-client")
+	lobbyClientPy = new File(lobbyClientDir, "client.py")
+	lobbyClientVersion = "1.1.3"
+	if(lobbyClientPy.exists()) {
+		def verMatcher = (lobbyClientPy.getText("UTF-8") =~ /APP_VERSION\s*=\s*"([^"]+)"/)
+		if(verMatcher.find()) {
+			lobbyClientVersion = verMatcher.group(1)
+		}
+	}
 }
 
 project.afterEvaluate {
-	preBuild.dependsOn 'copyPatchesFile'
+	preBuild.dependsOn 'copyPatchesFile', 'copyArcadeDefs', 'copyLobbyUi', 'copyLobbyBackupram'
 }
 
 android {
@@ -39,20 +70,37 @@ android {
 	}
 
 	defaultConfig {
-		versionCode (100 + gitVersionCode)
+		applicationId "com.virtualapplications.play.gsd"
+		versionCode (120 + gitVersionCode)
 		versionName gitVersionName
-		minSdkVersion 21
+		minSdkVersion 24
 		targetSdkVersion 35
+		buildConfigField "String", "LOBBY_SERVER_URL", "\"${project.ext.lobbyServerUrl.replace('\\', '\\\\').replace('"', '\\"')}\""
+		buildConfigField "String", "LOBBY_SECRET", "\"${project.ext.lobbySecret.replace('\\', '\\\\').replace('"', '\\"')}\""
+		buildConfigField "String", "LOBBY_CLIENT_VERSION", "\"${project.ext.lobbyClientVersion}\""
 		externalNativeBuild {
 			cmake {
 				arguments "-DANDROID_ARM_NEON=TRUE", "-DANDROID_TOOLCHAIN=clang",
 						"-DANDROID_CPP_FEATURES=exceptions rtti", "-DANDROID_STL=c++_static"
+				if (project.ext.playExtDir) {
+					arguments "-DPLAY_EXT_DIR=${project.ext.playExtDir}"
+				}
+				if (project.ext.playExtLib) {
+					arguments "-DPLAY_EXT_LIB=${project.ext.playExtLib}"
+				}
+				if (project.hasProperty("PLAY_DISABLE_EXT")) {
+					arguments "-DPLAY_DISABLE_EXT=${project.property('PLAY_DISABLE_EXT')}"
+				}
 				cppFlags "-frtti"
 				targets "Play"
 			}
 			ndkVersion "29.0.14206865"
 			ndk {
-				abiFilters 'armeabi-v7a', 'x86', 'x86_64', 'arm64-v8a'
+				if (project.hasProperty("PLAY_ABI_FILTERS")) {
+					abiFilters(*project.property("PLAY_ABI_FILTERS").toString().split(","))
+				} else {
+					abiFilters 'armeabi-v7a', 'x86', 'x86_64', 'arm64-v8a'
+				}
 			}
 		}
 	}
@@ -63,6 +111,9 @@ android {
 		implementation 'androidx.documentfile:documentfile:1.0.1'
 		api 'org.apache.commons:commons-lang3:3.4'
 		api 'commons-io:commons-io:2.13.0'
+		implementation('io.socket:socket.io-client:2.1.1') {
+			exclude group: 'org.json', module: 'json'
+		}
 	}
 
 	signingConfigs {
@@ -72,6 +123,9 @@ android {
 				storePassword PLAY_RELEASE_STORE_PASSWORD
 				keyAlias PLAY_RELEASE_KEY_ALIAS
 				keyPassword PLAY_RELEASE_KEY_PASSWORD
+				enableV1Signing false
+				enableV2Signing true
+				enableV3Signing true
 			}
 		} else {
 			release {
@@ -108,6 +162,21 @@ android {
 	task copyPatchesFile(type: Copy) {
 		from '../GameConfig.xml'
 		into 'src/main/assets'
+	}
+
+	task copyArcadeDefs(type: Copy) {
+		from '../arcadedefs'
+		into 'src/main/assets/arcadedefs'
+	}
+
+	task copyLobbyUi(type: Sync) {
+		from new File(project.ext.lobbyClientDir, "ui")
+		into 'src/main/assets/lobby'
+	}
+
+	task copyLobbyBackupram(type: Sync) {
+		from new File(project.ext.lobbyClientDir, "backupram")
+		into 'src/main/assets/backupram'
 	}
 
 	sourceSets.main {

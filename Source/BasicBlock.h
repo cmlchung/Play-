@@ -2,6 +2,7 @@
 
 #include "MIPS.h"
 #include "MemoryFunction.h"
+#include "JitBlockCache.h"
 #ifdef AOT_BUILD_CACHE
 #include "StdStream.h"
 #include <mutex>
@@ -74,9 +75,23 @@ public:
 	virtual ~CBasicBlock() = default;
 	void Execute();
 	void Compile();
+	bool Precompile(CJitBlockCache::PrecompiledBlock&);
 	virtual void CompileRange(CMipsJitter*);
 
 	void AddBlockCompileHints(uint32);
+	uint32 GetBlockCompileHints() const { return m_blockCompileHints; }
+	void SetUseNakedBlocks(bool enabled) { m_useNakedBlocks = enabled; }
+	bool GetUseNakedBlocks() const { return m_useNakedBlocks; }
+	void SetUseLeanEpilog(bool enabled) { m_useLeanEpilog = enabled; }
+	bool GetUseLeanEpilog() const { return m_useLeanEpilog; }
+	void* GetCode() const
+	{
+#ifndef AOT_USE_CACHE
+		return m_function.GetCode();
+#else
+		return reinterpret_cast<void*>(m_function);
+#endif
+	}
 
 	uint32 GetBeginAddress() const;
 	uint32 GetEndAddress() const;
@@ -106,11 +121,26 @@ protected:
 	CMIPS& m_context;
 
 	uint32 m_blockCompileHints = 0;
+	bool m_useNakedBlocks = false;
+	bool m_useLeanEpilog = false;
+
+	enum class EPILOG_BRANCH_TYPE
+	{
+		CONDITIONAL,
+		NONE,
+		ALWAYS_DIRECT,
+		ALWAYS_INDIRECT,
+	};
 
 	virtual void CompileProlog(CMipsJitter*);
 	virtual void CompileEpilog(CMipsJitter*, bool);
+	virtual uint64 GetCacheExtraFlags() const;
+	virtual bool IsCacheableAfterCompile() const { return true; }
+	virtual bool ComputeLoopsOnItself() const;
+	virtual EPILOG_BRANCH_TYPE ComputeEpilogBranchType() const;
 
 private:
+	bool BuildCacheKey(CJitBlockCache::CacheKey&) const;
 	void HandleExternalFunctionReference(uintptr_t, uint32, Jitter::CCodeGen::SYMBOL_REF_TYPE);
 
 #ifdef DEBUGGER_INCLUDED

@@ -1,4 +1,5 @@
 #include "Iop_NamcoSys246.h"
+#include <cmath>
 #include <cstring>
 #include "StdStreamUtils.h"
 #include "zip/ZipArchiveReader.h"
@@ -8,6 +9,7 @@
 #include "states/RegisterStateFile.h"
 #include "PathUtils.h"
 #include "iop/Iop_SifCmd.h"
+#include "iop/ioman/DirectoryDevice.h"
 #include "iop/namco_sys246/Iop_NamcoAcRam.h"
 
 using namespace Iop;
@@ -317,6 +319,25 @@ void CSys246::ProcessJvsPacket(const uint8* input, uint8* output)
 
 			(*output++) = 0x01; //Command success
 
+			if(m_spectatorInputMute)
+			{
+				(*output++) = 0; // Test button muted in spectator/standby mode
+				m_jvsLastReported[0] = 0;
+				m_jvsSawOpposite[0] = 0;
+				(*output++) = 0; // Player 1
+				(*output++) = 0;
+				(*dstSize) += 4;
+				if(playerCount == 2)
+				{
+					m_jvsLastReported[1] = 0;
+					m_jvsSawOpposite[1] = 0;
+					(*output++) = 0; // Player 2
+					(*output++) = 0;
+					(*dstSize) += 2;
+				}
+				break;
+			}
+
 			m_counter++;
 			if(m_testButtonState == 0 && m_jvsSystemButtonState == 0x03 && m_counter > 16)
 			{
@@ -331,14 +352,27 @@ void CSys246::ProcessJvsPacket(const uint8* input, uint8* output)
 			(*output++) = m_testButtonState;
 
 			//(*output++) = (m_jvsSystemButtonState == 0x03) ? 0x80 : 0;  //Test
-			(*output++) = static_cast<uint8>(m_jvsButtonState[0]);      //Player 1
-			(*output++) = static_cast<uint8>(m_jvsButtonState[0] >> 8); //Player 1
+			auto sampleJvsSwitches = [&](unsigned int p) -> uint16 {
+				const uint16 analog = (m_jvsMode != JVS_MODE::DRIVE) ? m_jvsAnalogButtonState[p] : 0;
+				const uint16 live = m_jvsButtonState[p] | analog;
+				const uint16 last = m_jvsLastReported[p];
+				const uint16 latched = static_cast<uint16>(~(live ^ last)) & m_jvsSawOpposite[p];
+				const uint16 out = live ^ latched;
+				m_jvsLastReported[p] = out;
+				m_jvsSawOpposite[p] = 0;
+				return out;
+			};
+
+			const uint16 p1Switches = sampleJvsSwitches(0);
+			(*output++) = static_cast<uint8>(p1Switches);      //Player 1
+			(*output++) = static_cast<uint8>(p1Switches >> 8); //Player 1
 			(*dstSize) += 4;
 
 			if(playerCount == 2)
 			{
-				(*output++) = static_cast<uint8>(m_jvsButtonState[1]);      //Player 2
-				(*output++) = static_cast<uint8>(m_jvsButtonState[1] >> 8); //Player 2
+				const uint16 p2Switches = sampleJvsSwitches(1);
+				(*output++) = static_cast<uint8>(p2Switches);      //Player 2
+				(*output++) = static_cast<uint8>(p2Switches >> 8); //Player 2
 				(*dstSize) += 2;
 			}
 		}
@@ -535,6 +569,10 @@ void CSys246::LoadState(Framework::CZipArchiveReader& archive)
 void CSys246::SetJvsMode(JVS_MODE jvsMode)
 {
 	m_jvsMode = jvsMode;
+	if(m_jvsMode == JVS_MODE::DRIVE)
+	{
+		memset(m_jvsAnalogButtonState, 0, sizeof(m_jvsAnalogButtonState));
+	}
 }
 
 void CSys246::SetBoardId(std::string boardId)
@@ -561,10 +599,24 @@ void CSys246::SetButtonState(unsigned int padNumber, PS2::CControllerInfo::BUTTO
 	//}
 	if(padNumber < JVS_PLAYER_COUNT)
 	{
+		if(button < 32)
+		{
+			if(pressed) m_rawButtonState[padNumber] |= (1u << button);
+			else m_rawButtonState[padNumber] &= ~(1u << button);
+		}
 		static const uint16 drumPressValue = 0x200;
 
-		m_jvsButtonState[padNumber] &= ~m_jvsButtonBits[button];
-		m_jvsButtonState[padNumber] |= (pressed ? m_jvsButtonBits[button] : 0);
+		const uint16 bit = m_jvsButtonBits[button];
+		const uint16 analog = (m_jvsMode != JVS_MODE::DRIVE) ? m_jvsAnalogButtonState[padNumber] : 0;
+		const uint16 prevLive = m_jvsButtonState[padNumber] | analog;
+		m_jvsButtonState[padNumber] &= ~bit;
+		m_jvsButtonState[padNumber] |= (pressed ? bit : 0);
+		const uint16 newLive = m_jvsButtonState[padNumber] | analog;
+		const uint16 changed = prevLive ^ newLive;
+		if(changed != 0)
+		{
+			m_jvsSawOpposite[padNumber] |= (changed & (newLive ^ m_jvsLastReported[padNumber]));
+		}
 
 		if(padNumber == 0)
 		{
@@ -643,8 +695,61 @@ void CSys246::SetButtonState(unsigned int padNumber, PS2::CControllerInfo::BUTTO
 	}
 }
 
+void CSys246::UpdateAnalogDpadState(unsigned int padNumber)
+{
+	if(padNumber >= JVS_PLAYER_COUNT || m_jvsMode == JVS_MODE::DRIVE) return;
+
+	static constexpr float DEADZONE = 0.30f;
+	static constexpr float SECTOR_TAN = 0.41421356f; // tan(22.5 deg) for equal 8-way sectors
+
+	const float x = (static_cast<float>(m_jvsAnalogLeftX[padNumber]) - 127.5f) / 127.5f;
+	const float y = (static_cast<float>(m_jvsAnalogLeftY[padNumber]) - 127.5f) / 127.5f;
+
+	uint16 newAnalogBits = 0;
+	if((x * x + y * y) >= (DEADZONE * DEADZONE))
+	{
+		const float ax = std::fabs(x);
+		const float ay = std::fabs(y);
+		if(ax > ay * SECTOR_TAN)
+		{
+			newAnalogBits |= (x < 0.0f)
+			                     ? m_jvsButtonBits[PS2::CControllerInfo::DPAD_LEFT]
+			                     : m_jvsButtonBits[PS2::CControllerInfo::DPAD_RIGHT];
+		}
+		if(ay > ax * SECTOR_TAN)
+		{
+			newAnalogBits |= (y < 0.0f)
+			                     ? m_jvsButtonBits[PS2::CControllerInfo::DPAD_UP]
+			                     : m_jvsButtonBits[PS2::CControllerInfo::DPAD_DOWN];
+		}
+	}
+
+	const uint16 prevLive = m_jvsButtonState[padNumber] | m_jvsAnalogButtonState[padNumber];
+	m_jvsAnalogButtonState[padNumber] = newAnalogBits;
+	const uint16 newLive = m_jvsButtonState[padNumber] | m_jvsAnalogButtonState[padNumber];
+	const uint16 changed = prevLive ^ newLive;
+	if(changed != 0)
+	{
+		m_jvsSawOpposite[padNumber] |= (changed & (newLive ^ m_jvsLastReported[padNumber]));
+	}
+}
+
 void CSys246::SetAxisState(unsigned int padNumber, PS2::CControllerInfo::BUTTON button, uint8 axisValue, uint8* ram)
 {
+	if(padNumber < JVS_PLAYER_COUNT && m_jvsMode != JVS_MODE::DRIVE)
+	{
+		if(button == PS2::CControllerInfo::BUTTON::ANALOG_LEFT_X)
+		{
+			m_jvsAnalogLeftX[padNumber] = axisValue;
+			UpdateAnalogDpadState(padNumber);
+		}
+		else if(button == PS2::CControllerInfo::BUTTON::ANALOG_LEFT_Y)
+		{
+			m_jvsAnalogLeftY[padNumber] = axisValue;
+			UpdateAnalogDpadState(padNumber);
+		}
+	}
+
 	switch(button)
 	{
 	case PS2::CControllerInfo::BUTTON::ANALOG_LEFT_X:
@@ -1111,6 +1216,10 @@ void CSys246::ReadBackupRam(uint32 backupRamAddr, uint8* buffer, uint32 size)
 
 void CSys246::WriteBackupRam(uint32 backupRamAddr, const uint8* buffer, uint32 size)
 {
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		return;
+	}
 	if((backupRamAddr >= BACKUP_RAM_SIZE) || ((backupRamAddr + size) > BACKUP_RAM_SIZE))
 	{
 		CLog::GetInstance().Warn(LOG_NAME, "Writing outside of backup RAM bounds.\r\n");

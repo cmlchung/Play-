@@ -21,6 +21,7 @@ public:
 
 	void SetCompileHints(uint32) override;
 	void SetRelativePipeTime(uint32);
+	uint32 GetVuMemAddressMask() const { return m_Lower.GetVuMemAddressMask(); }
 
 private:
 	void SetupReflectionTables();
@@ -215,6 +216,11 @@ private:
 		uint32 m_nImm24 = 0;
 		uint32 m_relativePipeTime = 0;
 		uint32 m_vuMemAddressMask;
+
+	public:
+		uint32 GetVuMemAddressMask() const { return m_vuMemAddressMask; }
+
+	private:
 
 		void SetBranchAddress(int32);
 		void SetBranchAddressConditional(Jitter::CONDITION, int32);

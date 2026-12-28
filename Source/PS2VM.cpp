@@ -1,5 +1,8 @@
 #include <cstdio>
+#include <chrono>
+#include <vector>
 #include <exception>
+#include "JitBlockCache.h"
 #include <memory>
 #include <climits>
 #include <fenv.h>
@@ -7,12 +10,15 @@
 #include "make_unique.h"
 #include "string_format.h"
 #include "PS2VM.h"
+#include "states/MemoryStateFile.h"
 #include "PS2VM_Preferences.h"
 #include "ee/PS2OS.h"
 #include "ee/EeExecutor.h"
 #include "Ps2Const.h"
 #include "iop/Iop_SifManPs2.h"
 #include "iop/UsbBuzzerDevice.h"
+#include "MemStream.h"
+#include "PtrStream.h"
 #include "StdStream.h"
 #include "StdStreamUtils.h"
 #include "states/MemoryStateFile.h"
@@ -25,9 +31,11 @@
 #include "PathUtils.h"
 #include "ThreadUtils.h"
 #include "iop/IopBios.h"
+#include "iop/ioman/DirectoryDevice.h"
 #include "iop/ioman/HardDiskDevice.h"
 #include "iop/ioman/OpticalMediaDevice.h"
 #include "iop/ioman/PreferenceDirectoryDevice.h"
+#include "zip/ZipDefs.h"
 #include "Log.h"
 #include "DiskUtils.h"
 #include "GameConfig.h"
@@ -59,6 +67,7 @@ CPS2VM::CPS2VM()
     , m_spuProfilerZone(CProfiler::GetInstance().RegisterZone("SPU"))
     , m_gsSyncProfilerZone(CProfiler::GetInstance().RegisterZone("GSSYNC"))
     , m_otherProfilerZone(CProfiler::GetInstance().RegisterZone("OTHER"))
+    , m_extension(CreatePlayExtension())
 {
 	// clang-format off
 	static const std::pair<const char*, const char*> basicDirectorySettings[] =
@@ -96,10 +105,29 @@ CPS2VM::CPS2VM()
 	ReloadFrameRateLimit();
 
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 100);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_VOLUME, 100);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_LATENCY, 1);
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_AUDIO_OUTPUT_DEVICE, "");
+	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_AUDIO_MUTEWHENFOCUSLOST, true);
+	m_audioVolume.store(std::clamp<int>(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_VOLUME), 0, 100), std::memory_order_relaxed);
 	ReloadSpuBlockCountImpl();
 
 	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_ARCADE_IO_SERVER_ENABLED, false);
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_IO_SERVER_PORT, 9876);
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_ETHERNET_TARGET, "");
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_ETHERNET_PORT, 0);
+	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_ARCADE_ETHERNET_STANDBY, false);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_LOBBY_CTRL_PORT, 0);
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_LOBBY_CTRL_TOKEN, "");
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_LOBBY_NAMES, "");
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_LOCKSTEP_DELAY, 0);
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_LOCKSTEP_STEPS, "");
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_ROLLBACK_FRAMES, 4);
+	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_ARCADE_REPLAY_SAVE, false);
+	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_PS2_ARCADE_REPLAY_MAX, 20);
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_REPLAY_GAME, "");
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_REPLAY_ROMHASH, "");
+	CAppConfig::GetInstance().RegisterPreferenceString(PREF_PS2_ARCADE_REPLAY_PLAY_PATH, "");
 }
 
 //////////////////////////////////////////////////
@@ -212,6 +240,27 @@ CSoundHandler* CPS2VM::GetSoundHandler()
 void CPS2VM::ReloadSpuBlockCount()
 {
 	m_mailBox.SendCall([this]() { ReloadSpuBlockCountImpl(); });
+}
+
+void CPS2VM::ReloadAudioSettings()
+{
+	SetAudioVolume(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_VOLUME));
+	m_mailBox.SendCall([this]() { ReloadSpuBlockCountImpl(); });
+}
+
+void CPS2VM::SetAudioVolume(int volume)
+{
+	m_audioVolume.store(std::clamp<int>(volume, 0, 100), std::memory_order_relaxed);
+}
+
+void CPS2VM::SetAudioMuted(bool muted)
+{
+	m_audioMuted.store(muted, std::memory_order_relaxed);
+}
+
+void CPS2VM::ReloadWidescreenPatch()
+{
+	m_mailBox.SendCall([this]() { m_extension->UpdateWidescreenPatch(*this); });
 }
 
 void CPS2VM::DestroySoundHandler()
@@ -474,6 +523,10 @@ void CPS2VM::CreateVM()
 	auto iopOs = dynamic_cast<CIopBios*>(m_iop->m_bios.get());
 
 	m_ee = std::make_unique<Ee::CSubSystem>(m_iop->m_ram, *iopOs);
+	if(iopOs)
+	{
+		iopOs->SetEeRam(m_ee->m_ram);
+	}
 	m_OnRequestLoadExecutableConnection = m_ee->m_os->OnRequestLoadExecutable.Connect(std::bind(&CPS2VM::ReloadExecutable, this, std::placeholders::_1, std::placeholders::_2));
 	m_OnExecutableChangeConnection = m_ee->m_os->OnExecutableChange.Connect(std::bind(&CPS2VM::OnExecutableChange, this));
 	m_OnCrtModeChangeConnection = m_ee->m_os->OnCrtModeChange.Connect(std::bind(&CPS2VM::OnCrtModeChange, this));
@@ -488,6 +541,11 @@ void CPS2VM::ResetVM()
 
 	assert(m_eeRamSize <= PS2::EE_RAM_SIZE);
 	assert(m_iopRamSize <= PS2::IOP_RAM_SIZE);
+
+	if(m_eePrecompiler)
+	{
+		m_eePrecompiler->Stop();
+	}
 
 	m_ee->Reset(m_eeRamSize);
 	m_iop->Reset();
@@ -535,6 +593,9 @@ void CPS2VM::ResetVM()
 	RegisterModulesInPadHandler();
 	m_gunListener = nullptr;
 	m_touchListener = nullptr;
+
+	m_fastStepMode = false;
+	m_extension->ResetAndConfigure(*this);
 }
 
 void CPS2VM::DestroyVM()
@@ -570,6 +631,202 @@ bool CPS2VM::SaveVMState(const fs::path& statePath)
 	return true;
 }
 
+namespace
+{
+	constexpr uint64 SAVESTATE_MAX_ARCHIVE_BYTES = 128ull * 1024ull * 1024ull;
+	constexpr uint64 SAVESTATE_MAX_UNCOMPRESSED_BYTES = 256ull * 1024ull * 1024ull;
+	constexpr uint32 SAVESTATE_MAX_ENTRIES = 256u;
+	constexpr uint32 SAVESTATE_MAX_CENTRAL_DIR_BYTES = 1024u * 1024u;
+	constexpr uint32 SAVESTATE_MAX_ENTRY_NAME_LEN = 256u;
+	constexpr uint32 SAVESTATE_MAX_XML_BYTES = 4u * 1024u * 1024u;
+
+	bool IsSafeZipEntryName(const std::string& name)
+	{
+		if(name.empty() || name.size() > SAVESTATE_MAX_ENTRY_NAME_LEN)
+		{
+			return false;
+		}
+		if(name.find("..") != std::string::npos)
+		{
+			return false;
+		}
+		for(unsigned char ch : name)
+		{
+			if(ch < 0x20u || ch == 0x7Fu)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool ValidateRawZipStream(Framework::CStream& stream, uint64& outTotalSize)
+	{
+		stream.Seek(0, Framework::STREAM_SEEK_END);
+		const uint64 totalSize = stream.Tell();
+		outTotalSize = totalSize;
+		if(totalSize < sizeof(Framework::Zip::ZIPDIRENDHEADER) || totalSize > SAVESTATE_MAX_ARCHIVE_BYTES)
+		{
+			return false;
+		}
+
+		//Scan backwards from EOF within max EOCD + comment window (65557 bytes)
+		const uint64 scanLen = std::min<uint64>(totalSize, 65535ull + sizeof(Framework::Zip::ZIPDIRENDHEADER));
+		const uint64 scanStart = totalSize - scanLen;
+		stream.Seek(static_cast<int64>(scanStart), Framework::STREAM_SEEK_SET);
+		std::vector<uint8> tail(static_cast<size_t>(scanLen));
+		if(stream.Read(tail.data(), tail.size()) != tail.size())
+		{
+			return false;
+		}
+
+		bool foundEocd = false;
+		Framework::Zip::ZIPDIRENDHEADER eocd = {};
+		for(size_t i = tail.size() - sizeof(Framework::Zip::ZIPDIRENDHEADER) + 1; i > 0; --i)
+		{
+			const size_t pos = i - 1;
+			uint32 sig = 0;
+			std::memcpy(&sig, tail.data() + pos, sizeof(sig));
+			if(sig == Framework::Zip::DIRENDHEADER_SIG)
+			{
+				std::memcpy(&eocd, tail.data() + pos, sizeof(eocd));
+				foundEocd = true;
+				break;
+			}
+		}
+		if(!foundEocd)
+		{
+			return false;
+		}
+		if(eocd.dirStartOffset == ~0U ||
+		   eocd.dirEntryCount == 0 ||
+		   eocd.dirEntryCount > SAVESTATE_MAX_ENTRIES ||
+		   eocd.dirSize == 0 ||
+		   eocd.dirSize > SAVESTATE_MAX_CENTRAL_DIR_BYTES ||
+		   eocd.dirStartOffset >= totalSize ||
+		   eocd.dirSize > totalSize - eocd.dirStartOffset)
+		{
+			return false;
+		}
+
+		stream.Seek(static_cast<int64>(eocd.dirStartOffset), Framework::STREAM_SEEK_SET);
+		std::vector<uint8> dirBuf(eocd.dirSize);
+		if(stream.Read(dirBuf.data(), dirBuf.size()) != dirBuf.size())
+		{
+			return false;
+		}
+
+		size_t off = 0;
+		uint64 totalUncompressed = 0;
+		for(uint32 idx = 0; idx < eocd.dirEntryCount; ++idx)
+		{
+			if(off + sizeof(Framework::Zip::ZIPDIRFILEHEADER) > dirBuf.size())
+			{
+				return false;
+			}
+			Framework::Zip::ZIPDIRFILEHEADER hdr = {};
+			std::memcpy(&hdr, dirBuf.data() + off, sizeof(hdr));
+			if(hdr.signature != Framework::Zip::DIRFILEHEADER_SIG)
+			{
+				return false;
+			}
+			if(hdr.fileNameLength == 0 || hdr.fileNameLength > SAVESTATE_MAX_ENTRY_NAME_LEN)
+			{
+				return false;
+			}
+			const size_t recSize = sizeof(Framework::Zip::ZIPDIRFILEHEADER) +
+			                       static_cast<size_t>(hdr.fileNameLength) +
+			                       static_cast<size_t>(hdr.extraFieldLength) +
+			                       static_cast<size_t>(hdr.fileCommentLength);
+			if(recSize > dirBuf.size() - off)
+			{
+				return false;
+			}
+			std::string entryName(reinterpret_cast<const char*>(dirBuf.data() + off + sizeof(Framework::Zip::ZIPDIRFILEHEADER)), hdr.fileNameLength);
+			if(!IsSafeZipEntryName(entryName))
+			{
+				return false;
+			}
+			if(hdr.compressionMethod != Framework::Zip::COMPRESSION_METHOD::STORE &&
+			   hdr.compressionMethod != Framework::Zip::COMPRESSION_METHOD::DEFLATE &&
+			   hdr.compressionMethod != Framework::Zip::COMPRESSION_METHOD::ZSTD)
+			{
+				return false;
+			}
+			if(hdr.fileStartOffset >= totalSize ||
+			   sizeof(Framework::Zip::ZIPFILEHEADER) > totalSize - hdr.fileStartOffset ||
+			   hdr.compressedSize > totalSize - hdr.fileStartOffset - sizeof(Framework::Zip::ZIPFILEHEADER))
+			{
+				return false;
+			}
+			totalUncompressed += hdr.uncompressedSize;
+			if(totalUncompressed > SAVESTATE_MAX_UNCOMPRESSED_BYTES)
+			{
+				return false;
+			}
+			off += recSize;
+		}
+
+		stream.Seek(0, Framework::STREAM_SEEK_SET);
+		return true;
+	}
+
+	bool ValidateSavestateArchive(Framework::CZipArchiveReader& archive, uint64 streamSize)
+	{
+		const auto& headers = archive.GetFileHeaders();
+		if(headers.empty() || headers.size() > SAVESTATE_MAX_ENTRIES)
+		{
+			return false;
+		}
+
+		uint64 totalDeclaredUncompressed = 0;
+		std::vector<uint8> probeBuf(16384);
+		for(const auto& entry : headers)
+		{
+			const std::string& name = entry.first;
+			const auto& hdr = entry.second;
+			if(!IsSafeZipEntryName(name))
+			{
+				return false;
+			}
+			if(hdr.fileStartOffset >= streamSize || hdr.compressedSize > streamSize - hdr.fileStartOffset)
+			{
+				return false;
+			}
+			totalDeclaredUncompressed += hdr.uncompressedSize;
+			if(totalDeclaredUncompressed > SAVESTATE_MAX_UNCOMPRESSED_BYTES)
+			{
+				return false;
+			}
+			//Probe actual decompressed size of XML state files to block deceptive-header DEFLATE zip bombs
+			const bool isXml = (name.size() >= 4 && name.compare(name.size() - 4, 4, ".xml") == 0);
+			if(isXml)
+			{
+				if(hdr.uncompressedSize > SAVESTATE_MAX_XML_BYTES)
+				{
+					return false;
+				}
+				auto entryStream = archive.BeginReadFile(name.c_str());
+				uint64 actualBytes = 0;
+				while(true)
+				{
+					const uint64 n = entryStream->Read(probeBuf.data(), probeBuf.size());
+					if(n == 0)
+					{
+						break;
+					}
+					actualBytes += n;
+					if(actualBytes > SAVESTATE_MAX_XML_BYTES)
+					{
+						return false;
+					}
+				}
+			}
+		}
+		return true;
+	}
+}
+
 bool CPS2VM::LoadVMState(const fs::path& statePath)
 {
 	if(m_ee->m_gs == NULL)
@@ -581,7 +838,18 @@ bool CPS2VM::LoadVMState(const fs::path& statePath)
 	try
 	{
 		auto stateStream = Framework::CreateInputStdStream(statePath.native());
+		uint64 streamSize = 0;
+		if(!ValidateRawZipStream(stateStream, streamSize))
+		{
+			CLog::GetInstance().Warn(LOG_NAME, "Rejected invalid or oversized savestate archive.\r\n");
+			return false;
+		}
 		Framework::CZipArchiveReader archive(stateStream);
+		if(!ValidateSavestateArchive(archive, streamSize))
+		{
+			CLog::GetInstance().Warn(LOG_NAME, "Rejected savestate archive during content validation.\r\n");
+			return false;
+		}
 
 		try
 		{
@@ -606,6 +874,102 @@ bool CPS2VM::LoadVMState(const fs::path& statePath)
 
 	OnMachineStateChange();
 
+	return true;
+}
+
+bool CPS2VM::SaveVMStateToBuffer(std::vector<uint8>& out)
+{
+	if(m_ee->m_gs == NULL)
+	{
+		return false;
+	}
+
+	try
+	{
+		Framework::CMemStream memStream;
+		Framework::CZipArchiveWriter archive;
+
+		m_ee->SaveState(archive);
+		m_iop->SaveState(archive);
+		m_ee->m_gs->SaveState(archive);
+		SaveVmTimingState(archive);
+
+		archive.Write(memStream);
+		const uint8* ptr = memStream.GetBuffer();
+		const size_t sz = memStream.GetSize();
+		out.assign(ptr, ptr + sz);
+	}
+	catch(...)
+	{
+		out.clear();
+		return false;
+	}
+
+	return !out.empty();
+}
+
+bool CPS2VM::CaptureVMStateArchive(std::shared_ptr<Framework::CZipArchiveWriter>& outArchive)
+{
+	if(m_ee->m_gs == NULL)
+	{
+		return false;
+	}
+
+	try
+	{
+		CMemoryStateFile::CScopedCopyMode copyMode;
+		auto archive = std::make_shared<Framework::CZipArchiveWriter>();
+		m_ee->SaveState(*archive);
+		m_iop->SaveState(*archive);
+		m_ee->m_gs->SaveState(*archive);
+		SaveVmTimingState(*archive);
+		outArchive = std::move(archive);
+	}
+	catch(...)
+	{
+		outArchive.reset();
+		return false;
+	}
+
+	return outArchive != nullptr;
+}
+
+bool CPS2VM::LoadVMStateFromBuffer(const std::vector<uint8>& in)
+{
+	if(m_ee->m_gs == NULL || in.empty())
+	{
+		return false;
+	}
+
+	try
+	{
+		Framework::CPtrStream ptrStream(in.data(), static_cast<uint32>(in.size()));
+		uint64 streamSize = 0;
+		if(!ValidateRawZipStream(ptrStream, streamSize))
+		{
+			CLog::GetInstance().Warn(LOG_NAME, "Rejected invalid or oversized savestate buffer.\r\n");
+			return false;
+		}
+		Framework::CZipArchiveReader archive(ptrStream);
+		if(!ValidateSavestateArchive(archive, streamSize))
+		{
+			CLog::GetInstance().Warn(LOG_NAME, "Rejected savestate buffer during content validation.\r\n");
+			return false;
+		}
+
+		m_ee->LoadState(archive);
+		m_iop->LoadState(archive);
+		m_ee->m_gs->LoadState(archive);
+		LoadVmTimingState(archive);
+
+		ReloadFrameRateLimit();
+	}
+	catch(...)
+	{
+		return false;
+	}
+
+	OnMachineStateChange();
 	return true;
 }
 
@@ -647,14 +1011,20 @@ void CPS2VM::ResumeImpl()
 
 void CPS2VM::DestroyImpl()
 {
+	if(m_eePrecompiler)
+	{
+		m_eePrecompiler->Stop();
+	}
 	DestroyGsHandlerImpl();
 	DestroyPadHandlerImpl();
 	DestroySoundHandlerImpl();
+	CJitBlockCache::GetInstance().Flush();
 	m_nEnd = true;
 }
 
 void CPS2VM::CreateGsHandlerImpl(const CGSHandler::FactoryFunction& factoryFunction)
 {
+	m_ee->SyncVpu1();
 	auto gs = m_ee->m_gs;
 	m_ee->m_gs = factoryFunction();
 	m_ee->m_gs->SetIntc(&m_ee->m_intc);
@@ -672,6 +1042,7 @@ void CPS2VM::CreateGsHandlerImpl(const CGSHandler::FactoryFunction& factoryFunct
 
 void CPS2VM::DestroyGsHandlerImpl()
 {
+	m_ee->SyncVpu1();
 	if(m_ee->m_gs == nullptr) return;
 	m_ee->m_gs->Release();
 	delete m_ee->m_gs;
@@ -694,15 +1065,27 @@ void CPS2VM::DestroyPadHandlerImpl()
 void CPS2VM::CreateSoundHandlerImpl(const CSoundHandler::FactoryFunction& factoryFunction)
 {
 	m_soundHandler = factoryFunction();
+	ReloadSpuBlockCountImpl();
 }
 
 void CPS2VM::ReloadSpuBlockCountImpl()
 {
 	ValidateThreadContext();
 	m_currentSpuBlock = 0;
+	const int latencyPreset = std::clamp<int>(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_LATENCY), 0, 2);
+	m_audioVolume.store(std::clamp<int>(CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_VOLUME), 0, 100), std::memory_order_relaxed);
 	auto spuBlockCount = CAppConfig::GetInstance().GetPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT);
+	if(m_soundHandler)
+	{
+		m_soundHandler->SetLatencyPreset(latencyPreset);
+		const int preferred = m_soundHandler->GetPreferredSpuBlockCount();
+		if(preferred > 0)
+		{
+			spuBlockCount = preferred;
+		}
+	}
 	assert(spuBlockCount <= MAX_BLOCK_COUNT);
-	spuBlockCount = std::min<int>(spuBlockCount, MAX_BLOCK_COUNT);
+	spuBlockCount = std::clamp<int>(spuBlockCount, 1, MAX_BLOCK_COUNT);
 	m_spuBlockCount = spuBlockCount;
 }
 
@@ -711,6 +1094,7 @@ void CPS2VM::DestroySoundHandlerImpl()
 	if(m_soundHandler == nullptr) return;
 	delete m_soundHandler;
 	m_soundHandler = nullptr;
+	ReloadSpuBlockCountImpl();
 }
 
 void CPS2VM::UpdateEe()
@@ -730,7 +1114,10 @@ void CPS2VM::UpdateEe()
 		m_cpuUtilisation.eeTotalTicks += executed;
 
 		m_ee->m_vpu0->Execute(m_singleStepVu0 ? 1 : executed);
-		m_ee->m_vpu1->Execute(m_singleStepVu1 ? 1 : executed);
+		if(!m_ee->IsMtvuEnabled())
+		{
+			m_ee->m_vpu1->Execute(m_singleStepVu1 ? 1 : executed);
+		}
 
 		m_eeExecutionTicks -= executed;
 		m_spuUpdateTicks -= (static_cast<int64>(executed) << SPU_UPDATE_TICKS_PRECISION);
@@ -802,8 +1189,22 @@ void CPS2VM::UpdateSpu()
 	{
 		if(m_soundHandler)
 		{
+			const unsigned int totalSamples = BLOCK_SIZE * m_spuBlockCount;
+			const int vol = m_audioMuted.load(std::memory_order_relaxed) ? 0 : m_audioVolume.load(std::memory_order_relaxed);
+			if(vol <= 0)
+			{
+				std::memset(m_samples, 0, totalSamples * sizeof(int16));
+			}
+			else if(vol < 100)
+			{
+				const int32 gain = (vol * 4096 + 50) / 100;
+				for(unsigned int i = 0; i < totalSamples; ++i)
+				{
+					m_samples[i] = static_cast<int16>((static_cast<int32>(m_samples[i]) * gain) >> 12);
+				}
+			}
 			m_soundHandler->RecycleBuffers();
-			m_soundHandler->Write(m_samples, BLOCK_SIZE * m_spuBlockCount, DST_SAMPLE_RATE);
+			m_soundHandler->Write(m_samples, totalSamples, DST_SAMPLE_RATE);
 		}
 		m_currentSpuBlock = 0;
 	}
@@ -887,6 +1288,13 @@ void CPS2VM::ReloadExecutable(const char* executablePath, const CPS2OS::Argument
 void CPS2VM::OnExecutableChange()
 {
 	CGameConfig::ApplyGameConfig(*this);
+	m_extension->OnExecutableChange(*this);
+	if(!m_eePrecompiler)
+	{
+		m_eePrecompiler = std::make_unique<CEePrecompiler>();
+	}
+	auto eeExecutor = static_cast<CEeExecutor*>(m_ee->m_EE.m_executor.get());
+	m_eePrecompiler->Start(*m_ee->m_os, m_ee->m_EE, *eeExecutor, m_ee->m_ram, m_eeRamSize);
 }
 
 void CPS2VM::OnCrtModeChange()
@@ -922,9 +1330,23 @@ void CPS2VM::EmuThread()
 		}
 		if(m_nStatus == RUNNING)
 		{
+			if(m_extension->IsReplayPaused())
+			{
+				if(m_pad != NULL)
+				{
+					m_pad->Update(m_ee->m_ram);
+				}
+				m_extension->TickReplayPaused(*this);
+				std::this_thread::sleep_for(std::chrono::milliseconds(16));
+				continue;
+			}
+
 			if(m_spuUpdateTicks <= 0)
 			{
-				UpdateSpu();
+				if(!m_fastStepMode && !m_extension->IsAudioMutedForFastForward())
+				{
+					UpdateSpu();
+				}
 				m_spuUpdateTicks += m_spuUpdateTicksTotal;
 			}
 
@@ -953,10 +1375,42 @@ void CPS2VM::EmuThread()
 #ifdef PROFILE
 							CProfilerZone profilerZone(m_gsSyncProfilerZone);
 #endif
-							m_ee->m_gs->SetVBlank();
+							if(m_fastStepMode || m_extension->IsFastForwarding())
+							{
+								if(!m_extension->IsRenderSkipped(m_ee->m_ram))
+								{
+									m_ee->SyncVpu1();
+								}
+								m_ee->m_gs->SetVBlankNoFlip();
+							}
+							else if(m_extension->ConsumeSuppressFlip())
+							{
+								m_ee->SyncVpu1();
+								m_ee->m_gs->Finish();
+								m_ee->m_gs->SetVBlankNoFlip();
+							}
+							else
+							{
+								m_ee->SyncVpu1();
+								m_ee->m_gs->SetVBlank();
+							}
 						}
 
-						if(m_pad != NULL)
+						// Pace the frame *after* presenting the finished frame and *before* polling
+						// controller input so the upcoming frame sees fresh inputs instead of inputs
+						// sampled ~14-15ms earlier before the frame limiter sleep.
+						if(!m_fastStepMode && !m_extension->ShouldSkipFrameLimit())
+						{
+							m_frameLimiter.SetSpeedPercent(m_extension->GetReplaySpeedPercent());
+							if(int paceMs = m_extension->ConsumePacingSleepMs(); paceMs > 0)
+							{
+								m_frameLimiter.DelayPhase(paceMs);
+							}
+							m_frameLimiter.EndFrame();
+							m_frameLimiter.BeginFrame();
+						}
+
+						if(m_pad != NULL && !m_fastStepMode)
 						{
 							m_pad->Update(m_ee->m_ram);
 						}
@@ -965,6 +1419,7 @@ void CPS2VM::EmuThread()
 						CProfiler::GetInstance().CountCurrentZone();
 #endif
 						OnNewFrame();
+						m_extension->OnVBlankPostFrame(*this, m_fastStepMode);
 #ifdef PROFILE
 						CProfiler::GetInstance().Reset();
 #endif
@@ -979,16 +1434,25 @@ void CPS2VM::EmuThread()
 						{
 							m_ee->m_gs->ResetVBlank();
 						}
-						m_frameLimiter.EndFrame();
-						m_frameLimiter.BeginFrame();
 					}
 				}
 
-				m_eeExecutionTicks += m_eeTickStep;
-				m_iopExecutionTicks += m_iopTickStep;
+				// On fast-step frames, once guest reaches VSync idle, fast-forward directly to VBlank.
+				if(m_fastStepMode && m_extension->IsFrameDone(m_ee->m_ram) && !m_inVblank && m_ee->IsCpuIdle() && m_vblankTicks > m_eeTickStep)
+				{
+					int ff = m_vblankTicks;
+					m_ee->CountTicks(ff);
+					m_vblankTicks = 0;
+					m_hblankTicks = 0;
+				}
+				else
+				{
+					m_eeExecutionTicks += m_eeTickStep;
+					m_iopExecutionTicks += m_iopTickStep;
 
-				UpdateEe();
-				UpdateIop();
+					UpdateEe();
+					UpdateIop();
+				}
 			}
 #ifdef DEBUGGER_INCLUDED
 			if(

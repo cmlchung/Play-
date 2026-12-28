@@ -231,12 +231,14 @@ private:
 	class CFramebuffer
 	{
 	public:
-		CFramebuffer(uint32, uint32, uint32, uint32, uint32, bool);
+		CFramebuffer(uint32, uint32, uint32, uint32, uint32, uint32, bool);
 		~CFramebuffer() = default;
 
 		uint32 m_basePtr;
 		uint32 m_width;
 		uint32 m_height;
+		uint32 m_scaledWidth;
+		uint32 m_scaledHeight;
 		uint32 m_psm;
 
 		Framework::OpenGl::CFramebuffer m_framebuffer;
@@ -247,6 +249,7 @@ private:
 		Framework::OpenGl::CRenderbuffer m_colorBufferMs;
 
 		CGsCachedArea m_cachedArea;
+		CGsCachedArea m_cachedAreaAlpha;
 	};
 	typedef std::shared_ptr<CFramebuffer> FramebufferPtr;
 	typedef std::vector<FramebufferPtr> FramebufferList;
@@ -254,7 +257,7 @@ private:
 	class CDepthbuffer
 	{
 	public:
-		CDepthbuffer(uint32, uint32, uint32, uint32, uint32, bool);
+		CDepthbuffer(uint32, uint32, uint32, uint32, uint32, uint32, bool);
 		~CDepthbuffer() = default;
 
 		uint32 m_basePtr;
@@ -311,6 +314,10 @@ private:
 
 	void InitializeRC();
 	void CheckExtensions();
+	void InitSamplers();
+	void ReleaseSamplers();
+	uint32 GetSamplerIndex(GLenum, GLenum, GLenum, GLenum) const;
+	void InvalidateBoundTextures();
 	void SetupTextureUpdaters();
 	virtual void PresentBackbuffer() = 0;
 	void MakeLinearZOrtho(float*, float, float, float, float);
@@ -348,7 +355,7 @@ private:
 	void FlushVertexBuffer();
 	void DoRenderPass();
 
-	void CopyToFb(int32, int32, int32, int32, int32, int32, int32, int32, int32, int32);
+	void CopyToFb(int32, int32, int32, int32, int32, int32, int32, int32, int32, int32, bool = false);
 	void DrawToDepth(unsigned int, uint64);
 
 	void SetRenderingContext(uint64);
@@ -361,7 +368,7 @@ private:
 	static bool CanRegionRepeatClampModeSimplified(uint32, uint32);
 	bool RequiresAlphaTestDepthTest_DepthFetch(const TEST&) const;
 	void FillShaderCapsFromTexture(SHADERCAPS&, const uint64&, const uint64&, const uint64&, const uint64&);
-	void FillShaderCapsFromTest(SHADERCAPS&, const uint64&);
+	void FillShaderCapsFromTest(SHADERCAPS&, const uint64&, const uint64&);
 	void FillShaderCapsFromAlpha(SHADERCAPS&, bool, const uint64&);
 
 	void SetupTexture(uint64, uint64, uint64, uint64, uint64);
@@ -380,6 +387,7 @@ private:
 	void TexUpdater_Invalid(uint32, uint32, unsigned int, unsigned int, unsigned int, unsigned int);
 
 	void TexUpdater_Psm32(uint32, uint32, unsigned int, unsigned int, unsigned int, unsigned int);
+	void TexUpdater_Psm24(uint32, uint32, unsigned int, unsigned int, unsigned int, unsigned int);
 	template <typename>
 	void TexUpdater_Psm16(uint32, uint32, unsigned int, unsigned int, unsigned int, unsigned int);
 
@@ -398,7 +406,10 @@ private:
 	uint32 m_nTexHeight;
 
 	bool m_forceBilinearTextures = false;
-	unsigned int m_fbScale = 1;
+	unsigned int m_fbScaleNum = 1;
+	unsigned int m_fbScaleDen = 1;
+	uint32 ScaleFbCoord(uint32 v) const { return (v * m_fbScaleNum) / m_fbScaleDen; }
+	uint32 ScaleFbCoordCeil(uint32 v) const { return (v * m_fbScaleNum + m_fbScaleDen - 1) / m_fbScaleDen; }
 	bool m_multisampleEnabled = false;
 	bool m_depthTestingEnabled = true;
 	bool m_alphaBlendingEnabled = true;
@@ -413,13 +424,18 @@ private:
 
 	void PopulateFramebuffer(const FramebufferPtr&);
 	void CommitFramebufferDirtyPages(const FramebufferPtr&, unsigned int, unsigned int);
-	void ResolveFramebufferMultisample(const FramebufferPtr&, uint32);
+	void ResolveFramebufferMultisample(const FramebufferPtr&);
 
 	Framework::OpenGl::ProgramPtr m_presentProgram;
 	Framework::OpenGl::CBuffer m_presentVertexBuffer;
 	Framework::OpenGl::CVertexArray m_presentVertexArray;
 	GLint m_presentTextureUniform = -1;
 	GLint m_presentTexCoordScaleUniform = -1;
+	GLint m_presentPostProcessModeUniform = -1;
+	GLint m_presentTexSizeUniform = -1;
+	GLint m_presentVpSizeUniform = -1;
+	GLint m_presentUvMaxUniform = -1;
+	int m_postProcessMode = CGSHandler::POSTPROCESS_BILINEAR;
 
 	Framework::OpenGl::ProgramPtr m_copyToFbProgram;
 	Framework::OpenGl::CTexture m_copyToFbTexture;
@@ -464,6 +480,7 @@ private:
 		GLSTATE_FRAMEBUFFER = 0x0100,
 		GLSTATE_VIEWPORT = 0x0200,
 		GLSTATE_DEPTHTEST = 0x0400,
+		GLSTATE_VAO = 0x0800,
 	};
 
 	ShaderMap m_shaders;
@@ -475,8 +492,18 @@ private:
 	Framework::OpenGl::CBuffer m_fragmentParamsBuffer;
 	VertexBuffer m_vertexBuffer;
 
+	std::array<GLuint, 16> m_samplers = {};
+	GLuint m_boundTexture0 = 0;
+	GLuint m_boundTexture1 = 0;
+	GLuint m_boundSampler0 = 0;
+	bool m_boundTex0SwizzleValid = false;
+	bool m_boundTex0AlphaAsIndex = false;
+
 	//If GPU has framebuffer fetch extension, some things will be done
 	//within the shader, such alpha blending
 	bool m_hasFramebufferFetchExtension = false;
 	bool m_hasFramebufferFetchDepthExtension = false;
+	bool m_hasTextureGather = false;
+	bool m_isGles31OrHigher = false;
+	bool m_hasClipControl = false;
 };

@@ -1,4 +1,7 @@
 #include "ArcadeUtils.h"
+#include <algorithm>
+#include <cctype>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include "string_format.h"
 #include "PathUtils.h"
@@ -10,6 +13,13 @@
 #include "BootablesProcesses.h"
 #include "ArcadeDefinition.h"
 #include "ee/EeExecutor.h"
+#ifdef __ANDROID__
+#include "android/AssetManager.h"
+#include "android/AssetStream.h"
+#include "android/ContentStream.h"
+#include "android/ContentUtils.h"
+#include "zip/ZipArchiveReader.h"
+#endif
 
 #include "arcadedrivers/NamcoSys246Driver.h"
 #include "arcadedrivers/NamcoSys147Driver.h"
@@ -161,13 +171,19 @@ ARCADE_MACHINE_DEF ReadArcadeMachineDefinition(const fs::path& arcadeDefPath)
 	    [&arcadeDefPath]() {
 		    try
 		    {
+#ifdef __ANDROID__
+			    std::string assetPath = "arcadedefs/" + arcadeDefPath.filename().string();
+			    Framework::Android::CAssetStream defStream(assetPath.c_str());
+			    return defStream.ReadString();
+#else
 			    auto defStream = Framework::CreateInputStdStream(arcadeDefPath.native());
 			    return defStream.ReadString();
+#endif
 		    }
 		    catch(...)
 		    {
 			    throw std::runtime_error(string_format("Failed to read arcade definition file located at '%s'.",
-			                                           fs::absolute(arcadeDefPath).string().c_str()));
+			                                           arcadeDefPath.string().c_str()));
 		    }
 	    }();
 
@@ -274,8 +290,239 @@ void ApplyParentDefValues(ARCADE_MACHINE_DEF& def, const ARCADE_MACHINE_DEF& par
 	}
 }
 
+#ifdef __ANDROID__
+namespace
+{
+	struct ANDROID_ARCADE_ROM_ENTRY
+	{
+		std::string normalizedRelPath;
+		std::string lowerFileName;
+		std::string fileUri;
+	};
+
+	std::mutex g_androidArcadeRomMutex;
+	std::vector<ANDROID_ARCADE_ROM_ENTRY> g_androidArcadeRomFiles;
+
+	std::string ToLowerAscii(std::string s)
+	{
+		std::transform(s.begin(), s.end(), s.begin(),
+		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return s;
+	}
+
+	bool ZipContainsFile(const fs::path& archivePath, const std::string& innerPath)
+	{
+		try
+		{
+			std::unique_ptr<Framework::CStream> inputStream;
+			if(Framework::Android::CContentUtils::IsContentPath(archivePath))
+			{
+				auto uri = Framework::Android::CContentUtils::BuildUriFromPath(archivePath);
+				inputStream = std::make_unique<Framework::Android::CContentStream>(uri.c_str(), "r");
+			}
+			else
+			{
+				inputStream = std::make_unique<Framework::CStdStream>(Framework::CreateInputStdStream(archivePath.native()));
+			}
+			Framework::CZipArchiveReader archiveReader(*inputStream);
+			return archiveReader.GetFileHeader(innerPath.c_str()) != nullptr;
+		}
+		catch(...)
+		{
+			return false;
+		}
+	}
+
+	bool IsArcadeMachineAvailableOnAndroid(const ARCADE_MACHINE_DEF& def)
+	{
+		fs::path arcadeRomPath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ARCADEROMS_DIRECTORY);
+
+		if(!def.dongleFileName.empty())
+		{
+			std::string zipName = def.id + ".zip";
+			if(fs::exists(arcadeRomPath / zipName) || !ArcadeUtils::FindAndroidArcadeRomFile("", zipName).empty())
+			{
+				return true;
+			}
+			if(!def.parent.empty())
+			{
+				std::string parentZipName = def.parent + ".zip";
+				std::string innerPath = string_format("%s/%s", def.id.c_str(), def.dongleFileName.c_str());
+				fs::path parentZipPath = arcadeRomPath / parentZipName;
+				if(!fs::exists(parentZipPath))
+				{
+					parentZipPath = ArcadeUtils::FindAndroidArcadeRomFile("", parentZipName);
+				}
+				if(!parentZipPath.empty() && ZipContainsFile(parentZipPath, innerPath))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		if(!def.nandFileName.empty())
+		{
+			auto baseId = def.parent.empty() ? def.id : def.parent;
+			if(fs::exists(arcadeRomPath / baseId / def.nandFileName) ||
+			   !ArcadeUtils::FindAndroidArcadeRomFile(baseId, def.nandFileName).empty())
+			{
+				return true;
+			}
+			if(def.parent.empty() &&
+			   (fs::exists(arcadeRomPath / def.nandFileName) ||
+			    !ArcadeUtils::FindAndroidArcadeRomFile("", def.nandFileName).empty()))
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+}
+
+void ArcadeUtils::ClearAndroidArcadeRomFiles()
+{
+	std::lock_guard<std::mutex> lock(g_androidArcadeRomMutex);
+	g_androidArcadeRomFiles.clear();
+}
+
+void ArcadeUtils::RegisterAndroidArcadeRomFile(const std::string& relativePath, const std::string& fileUri)
+{
+	std::string normalized = ToLowerAscii(relativePath);
+	std::replace(normalized.begin(), normalized.end(), '\\', '/');
+	while(!normalized.empty() && normalized.front() == '/')
+	{
+		normalized.erase(normalized.begin());
+	}
+	std::string lowerFileName = normalized;
+	if(auto slashPos = normalized.rfind('/'); slashPos != std::string::npos)
+	{
+		lowerFileName = normalized.substr(slashPos + 1);
+	}
+
+	std::lock_guard<std::mutex> lock(g_androidArcadeRomMutex);
+	g_androidArcadeRomFiles.push_back({std::move(normalized), std::move(lowerFileName), fileUri});
+}
+
+fs::path ArcadeUtils::FindAndroidArcadeRomFile(const std::string& subDir, const std::string& fileName)
+{
+	std::string targetSubDir = ToLowerAscii(subDir);
+	std::string targetFile = ToLowerAscii(fileName);
+	std::lock_guard<std::mutex> lock(g_androidArcadeRomMutex);
+
+	if(!targetSubDir.empty())
+	{
+		std::string exactSuffix = targetSubDir + "/" + targetFile;
+		std::string nestedSuffix = "/" + exactSuffix;
+		for(const auto& entry : g_androidArcadeRomFiles)
+		{
+			if(entry.normalizedRelPath == exactSuffix)
+			{
+				return fs::path(entry.fileUri);
+			}
+			if(entry.normalizedRelPath.size() > nestedSuffix.size() &&
+			   entry.normalizedRelPath.compare(entry.normalizedRelPath.size() - nestedSuffix.size(), nestedSuffix.size(), nestedSuffix) == 0)
+			{
+				return fs::path(entry.fileUri);
+			}
+		}
+		return fs::path();
+	}
+
+	for(const auto& entry : g_androidArcadeRomFiles)
+	{
+		if(entry.lowerFileName == targetFile)
+		{
+			return fs::path(entry.fileUri);
+		}
+	}
+	return fs::path();
+}
+#endif
+
+bool ArcadeUtils::DoesArcadeDefExist(const fs::path& arcadeDefFilename)
+{
+#ifdef __ANDROID__
+	auto assetManager = Framework::Android::CAssetManager::GetInstance().GetAssetManager();
+	if(!assetManager)
+	{
+		return false;
+	}
+	std::string assetPath = "arcadedefs/" + arcadeDefFilename.filename().string();
+	AAsset* asset = AAssetManager_open(assetManager, assetPath.c_str(), AASSET_MODE_UNKNOWN);
+	if(!asset)
+	{
+		return false;
+	}
+	AAsset_close(asset);
+	return true;
+#else
+	auto arcadeDefsPath = Framework::PathUtils::GetAppResourcesPath() / "arcadedefs";
+	return fs::exists(arcadeDefsPath / arcadeDefFilename.filename());
+#endif
+}
+
 void ArcadeUtils::RegisterArcadeMachines()
 {
+#ifdef __ANDROID__
+	auto assetManager = Framework::Android::CAssetManager::GetInstance().GetAssetManager();
+	if(!assetManager)
+	{
+		return;
+	}
+
+	AAssetDir* assetDir = AAssetManager_openDir(assetManager, "arcadedefs");
+	if(!assetDir)
+	{
+		return;
+	}
+
+	std::set<fs::path> inactiveArcadeDefs;
+	{
+		auto arcadeBootables = BootablesDb::CClient::GetInstance().GetBootables(BootablesDb::CClient::SORT_METHOD_ARCADE);
+		for(const auto& bootable : arcadeBootables)
+		{
+			inactiveArcadeDefs.insert(bootable.path.filename());
+		}
+	}
+
+	while(const char* fileName = AAssetDir_getNextFileName(assetDir))
+	{
+		fs::path arcadeDefFilename(fileName);
+		if(arcadeDefFilename.extension() != ".arcadedef")
+		{
+			continue;
+		}
+		try
+		{
+			auto def = ReadArcadeMachineDefinition(arcadeDefFilename);
+			if(!def.parent.empty())
+			{
+				auto parentDef = ReadArcadeMachineDefinition(fs::path(def.parent + ".arcadedef"));
+				ApplyParentDefValues(def, parentDef);
+			}
+			if(!IsArcadeMachineAvailableOnAndroid(def))
+			{
+				continue;
+			}
+			inactiveArcadeDefs.erase(arcadeDefFilename);
+			BootablesDb::CClient::GetInstance().RegisterBootable(arcadeDefFilename, "", "", BootableUtils::PS2_ARCADE);
+			BootablesDb::CClient::GetInstance().SetTitle(arcadeDefFilename, def.name.c_str());
+		}
+		catch(const std::exception& exception)
+		{
+			printf("Warning: Failed to register arcade machine '%s': %s\r\n",
+			       arcadeDefFilename.string().c_str(), exception.what());
+		}
+	}
+	AAssetDir_close(assetDir);
+
+	for(const auto& inactiveArcadeDef : inactiveArcadeDefs)
+	{
+		BootablesDb::CClient::GetInstance().UnregisterBootable(inactiveArcadeDef);
+	}
+#else
 	auto arcadeDefsPath = Framework::PathUtils::GetAppResourcesPath() / "arcadedefs";
 	if(!fs::exists(arcadeDefsPath))
 	{
@@ -318,6 +565,7 @@ void ArcadeUtils::RegisterArcadeMachines()
 	{
 		BootablesDb::CClient::GetInstance().UnregisterBootable(inactiveArcadeDef);
 	}
+#endif
 }
 
 static CNamcoSys246Driver g_sys246Driver;
@@ -370,7 +618,7 @@ void ArcadeUtils::BootArcadeMachine(CPS2VM* virtualMachine, const fs::path& arca
 		    ApplyIdleLoopBlocksFromArcadeDefinition(virtualMachine, def);
 	    };
 
-#ifndef DEBUGGER_INCLUDED
+#if !defined(DEBUGGER_INCLUDED) && !defined(__ANDROID__)
 	virtualMachine->Resume();
 #endif
 

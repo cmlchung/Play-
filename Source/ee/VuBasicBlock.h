@@ -12,6 +12,10 @@ public:
 
 protected:
 	void CompileRange(CMipsJitter*) override;
+	uint64 GetCacheExtraFlags() const override;
+	bool IsCacheableAfterCompile() const override { return m_isLinkable; }
+	bool ComputeLoopsOnItself() const override;
+	EPILOG_BRANCH_TYPE ComputeEpilogBranchType() const override;
 
 private:
 	struct INTEGER_BRANCH_DELAY_INFO

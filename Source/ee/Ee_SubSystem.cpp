@@ -1,4 +1,11 @@
+#include <cstdlib>
+#include <fenv.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <Windows.h>
+#endif
 #include "Ee_SubSystem.h"
+#include "../FpUtils.h"
 #include "EeExecutor.h"
 #include "VuExecutor.h"
 #include "AppConfig.h"
@@ -26,10 +33,56 @@ using namespace Ee;
 
 #define FAKE_IOP_RAM_SIZE (0x1000)
 
+static uint8* AllocFastMemArena()
+{
+#if defined(_WIN32) && defined(_M_X64)
+	const char* noFastMem = std::getenv("PLAY_NO_FASTMEM");
+	if(noFastMem && noFastMem[0] == '1')
+	{
+		return nullptr;
+	}
+	if(auto* base = reinterpret_cast<uint8*>(VirtualAlloc(nullptr, 0x100000000ULL, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS)))
+	{
+		constexpr uintptr_t EE_SPR_VADDR = 0x70000000u;
+		void* ram = VirtualAlloc(base, PS2::EE_RAM_SIZE, MEM_COMMIT, PAGE_READWRITE);
+		void* spr = VirtualAlloc(base + EE_SPR_VADDR, PS2::EE_SPR_SIZE, MEM_COMMIT, PAGE_READWRITE);
+		if(ram == base && spr == base + EE_SPR_VADDR)
+		{
+			return base;
+		}
+		VirtualFree(base, 0, MEM_RELEASE);
+	}
+#endif
+	return nullptr;
+}
+
+static uint8* AllocWatchedEeRam()
+{
+#ifdef _WIN32
+	if(auto* ptr = VirtualAlloc(nullptr, PS2::EE_RAM_SIZE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE))
+	{
+		return reinterpret_cast<uint8*>(ptr);
+	}
+#endif
+	return reinterpret_cast<uint8*>(framework_aligned_alloc(PS2::EE_RAM_SIZE, framework_getpagesize()));
+}
+
+static void FreeWatchedEeRam(uint8* ptr)
+{
+#ifdef _WIN32
+	if(ptr && VirtualFree(ptr, 0, MEM_RELEASE))
+	{
+		return;
+	}
+#endif
+	framework_aligned_free(ptr);
+}
+
 CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
-    : m_ram(reinterpret_cast<uint8*>(framework_aligned_alloc(PS2::EE_RAM_SIZE, framework_getpagesize())))
+    : m_fastMemBase(AllocFastMemArena())
+    , m_ram(m_fastMemBase ? m_fastMemBase : AllocWatchedEeRam())
     , m_bios(new uint8[PS2::EE_BIOS_SIZE])
-    , m_spr(reinterpret_cast<uint8*>(framework_aligned_alloc(PS2::EE_SPR_SIZE, 0x10)))
+    , m_spr(m_fastMemBase ? (m_fastMemBase + 0x70000000u) : reinterpret_cast<uint8*>(framework_aligned_alloc(PS2::EE_SPR_SIZE, 0x10)))
     , m_fakeIopRam(new uint8[FAKE_IOP_RAM_SIZE])
     , m_vuMem0(reinterpret_cast<uint8*>(framework_aligned_alloc(PS2::VUMEM0SIZE, 0x10)))
     , m_microMem0(new uint8[PS2::MICROMEM0SIZE])
@@ -73,7 +126,8 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 
 	//EmotionEngine context setup
 	{
-		m_EE.m_executor = std::make_unique<CEeExecutor>(m_EE, m_ram);
+		m_EE.m_fastMemBase = m_fastMemBase;
+		m_EE.m_executor = std::make_unique<CEeExecutor>(m_EE, m_ram, m_fastMemBase);
 
 		//Read map
 		m_EE.m_pMemoryMap->InsertReadMap(0x00000000, PS2::EE_RAM_SIZE - 1, m_ram, 0x00);
@@ -81,8 +135,8 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 		m_EE.m_pMemoryMap->InsertReadMap(0x10000000, 0x10FFFFFF, std::bind(&CSubSystem::IOPortReadHandler, this, PLACEHOLDER_1), 0x02);
 		m_EE.m_pMemoryMap->InsertReadMap(PS2::MICROMEM0ADDR, PS2::MICROMEM0ADDR + PS2::MICROMEM0SIZE - 1, m_microMem0, 0x03);
 		m_EE.m_pMemoryMap->InsertReadMap(PS2::VUMEM0ADDR, PS2::VUMEM0ADDR + PS2::VUMEM0SIZE - 1, m_vuMem0, 0x04);
-		m_EE.m_pMemoryMap->InsertReadMap(PS2::MICROMEM1ADDR, PS2::MICROMEM1ADDR + PS2::MICROMEM1SIZE - 1, m_microMem1, 0x05);
-		m_EE.m_pMemoryMap->InsertReadMap(PS2::VUMEM1ADDR, PS2::VUMEM1ADDR + PS2::VUMEM1SIZE - 1, m_vuMem1, 0x06);
+		m_EE.m_pMemoryMap->InsertReadMap(PS2::MICROMEM1ADDR, PS2::MICROMEM1ADDR + PS2::MICROMEM1SIZE - 1, std::bind(&CSubSystem::Vu1MicroMemReadHandler, this, PLACEHOLDER_1), 0x05);
+		m_EE.m_pMemoryMap->InsertReadMap(PS2::VUMEM1ADDR, PS2::VUMEM1ADDR + PS2::VUMEM1SIZE - 1, std::bind(&CSubSystem::Vu1MemReadHandler, this, PLACEHOLDER_1), 0x06);
 		m_EE.m_pMemoryMap->InsertReadMap(0x12000000, 0x12FFFFFF, std::bind(&CSubSystem::IOPortReadHandler, this, PLACEHOLDER_1), 0x07);
 		m_EE.m_pMemoryMap->InsertReadMap(0x1C000000, 0x1C001000, m_fakeIopRam, 0x08);
 		m_EE.m_pMemoryMap->InsertReadMap(PS2::EE_BIOS_ADDR, PS2::EE_BIOS_ADDR + PS2::EE_BIOS_SIZE - 1, m_bios, 0x09);
@@ -94,7 +148,7 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 		m_EE.m_pMemoryMap->InsertWriteMap(PS2::MICROMEM0ADDR, PS2::MICROMEM0ADDR + PS2::MICROMEM0SIZE - 1, std::bind(&CSubSystem::Vu0MicroMemWriteHandler, this, PLACEHOLDER_1, PLACEHOLDER_2), 0x03);
 		m_EE.m_pMemoryMap->InsertWriteMap(PS2::VUMEM0ADDR, PS2::VUMEM0ADDR + PS2::VUMEM0SIZE - 1, m_vuMem0, 0x04);
 		m_EE.m_pMemoryMap->InsertWriteMap(PS2::MICROMEM1ADDR, PS2::MICROMEM1ADDR + PS2::MICROMEM1SIZE - 1, std::bind(&CSubSystem::Vu1MicroMemWriteHandler, this, PLACEHOLDER_1, PLACEHOLDER_2), 0x05);
-		m_EE.m_pMemoryMap->InsertWriteMap(PS2::VUMEM1ADDR, PS2::VUMEM1ADDR + PS2::VUMEM1SIZE - 1, m_vuMem1, 0x06);
+		m_EE.m_pMemoryMap->InsertWriteMap(PS2::VUMEM1ADDR, PS2::VUMEM1ADDR + PS2::VUMEM1SIZE - 1, std::bind(&CSubSystem::Vu1MemWriteHandler, this, PLACEHOLDER_1, PLACEHOLDER_2), 0x06);
 		m_EE.m_pMemoryMap->InsertWriteMap(0x12000000, 0x12FFFFFF, std::bind(&CSubSystem::IOPortWriteHandler, this, PLACEHOLDER_1, PLACEHOLDER_2), 0x07);
 
 		//Instruction map
@@ -152,8 +206,8 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 	m_VU1.m_vuMem = m_vuMem1;
 
 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF0, std::bind(&CVif::ReceiveDMA, &m_vpu0->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
-	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF1, std::bind(&CVif::ReceiveDMA, &m_vpu1->GetVif(), PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
-	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF, std::bind(&CGIF::ReceiveDMA, &m_gif, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
+	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_VIF1, std::bind(&CSubSystem::ReceiveVif1Dma, this, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
+	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_GIF, std::bind(&CSubSystem::ReceiveGifDma, this, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_TO_IPU, std::bind(&CIPU::ReceiveDMA4, &m_ipu, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_4, m_ram, m_spr));
 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_SIF0, std::bind(&CSIF::ReceiveDMA5, &m_sif, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
 	m_dmac.SetChannelTransferFunction(CDMAC::CHANNEL_ID_SIF1, std::bind(&CSIF::ReceiveDMA6, &m_sif, PLACEHOLDER_1, PLACEHOLDER_2, PLACEHOLDER_3, PLACEHOLDER_4));
@@ -164,15 +218,38 @@ CSubSystem::CSubSystem(uint8* iopRam, CIopBios& iopBios)
 	m_OnRequestInstructionCacheFlushConnection = m_os->OnRequestInstructionCacheFlush.Connect(std::bind(&CSubSystem::FlushInstructionCache, this));
 
 	SetupEePageTable();
+
+#if !defined(__EMSCRIPTEN__) && !defined(DEBUGGER_INCLUDED)
+	const char* mtvuEnv = std::getenv("PLAY_MTVU");
+	bool mtvuDisabled = (mtvuEnv && mtvuEnv[0] == '0');
+	m_mtvuEnabled = !mtvuDisabled && (std::thread::hardware_concurrency() > 1);
+	if(m_mtvuEnabled)
+	{
+		StartMtvuThread();
+	}
+#endif
 }
 
 CSubSystem::~CSubSystem()
 {
+	StopMtvuThread();
 	m_EE.m_executor->Reset();
 	delete m_os;
-	framework_aligned_free(m_ram);
+	if(m_fastMemBase)
+	{
+#ifdef _WIN32
+		VirtualFree(m_fastMemBase, 0, MEM_RELEASE);
+#endif
+		m_fastMemBase = nullptr;
+		m_ram = nullptr;
+		m_spr = nullptr;
+	}
+	else
+	{
+		FreeWatchedEeRam(m_ram);
+		framework_aligned_free(m_spr);
+	}
 	delete[] m_bios;
-	framework_aligned_free(m_spr);
 	delete[] m_fakeIopRam;
 	framework_aligned_free(m_vuMem0);
 	delete[] m_microMem0;
@@ -187,11 +264,13 @@ void CSubSystem::SetVpu0(std::shared_ptr<CVpu> newVpu0)
 
 void CSubSystem::SetVpu1(std::shared_ptr<CVpu> newVpu1)
 {
+	SyncVpu1();
 	m_vpu1 = newVpu1;
 }
 
 void CSubSystem::Reset(uint32 ramSize)
 {
+	SyncVpu1();
 	m_os->Release();
 	m_EE.m_executor->Reset();
 
@@ -310,9 +389,12 @@ void CSubSystem::CountTicks(int ticks)
 	{
 		m_dmac.ResumeDMA0();
 	}
-	if(m_vpu1->IsVuReady() || (m_vpu1->IsVuRunning() && !m_vpu1->GetVif().IsWaitingForProgramEnd()))
+	if(!m_mtvuEnabled)
 	{
-		m_dmac.ResumeDMA1();
+		if(m_vpu1->IsVuReady() || (m_vpu1->IsVuRunning() && !m_vpu1->GetVif().IsWaitingForProgramEnd()))
+		{
+			m_dmac.ResumeDMA1();
+		}
 	}
 	m_dmac.ResumeDMA2();
 	m_dmac.ResumeDMA8();
@@ -320,7 +402,15 @@ void CSubSystem::CountTicks(int ticks)
 	m_gif.CountTicks(ticks);
 	m_ipu.CountTicks(ticks);
 	m_vpu0->GetVif().CountTicks(ticks);
-	m_vpu1->GetVif().CountTicks(ticks);
+	if(!m_mtvuEnabled)
+	{
+		m_vpu1->GetVif().CountTicks(ticks);
+	}
+	else if(m_vpu1->GetVif().HasPendingInterrupt())
+	{
+		SyncVpu1();
+		m_vpu1->GetVif().CountTicks(ticks);
+	}
 	ExecuteIpu();
 	if(!m_EE.m_State.nHasException)
 	{
@@ -369,6 +459,7 @@ void CSubSystem::NotifyVBlankEnd()
 
 void CSubSystem::SaveState(Framework::CZipArchiveWriter& archive)
 {
+	SyncVpu1();
 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_EE, &m_EE.m_State, sizeof(MIPSSTATE)));
 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_VU0, &m_VU0.m_State, sizeof(MIPSSTATE)));
 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_VU1, &m_VU1.m_State, sizeof(MIPSSTATE)));
@@ -392,6 +483,7 @@ void CSubSystem::SaveState(Framework::CZipArchiveWriter& archive)
 
 void CSubSystem::LoadState(Framework::CZipArchiveReader& archive)
 {
+	SyncVpu1();
 	m_EE.m_executor->ClearActiveBlocksInRange(0, PS2::EE_RAM_SIZE, false);
 	m_vpu0->GetContext().m_executor->ClearActiveBlocksInRange(0, PS2::MICROMEM0SIZE, false);
 	m_vpu1->GetContext().m_executor->ClearActiveBlocksInRange(0, PS2::MICROMEM1SIZE, false);
@@ -439,7 +531,15 @@ uint32 CSubSystem::IOPortReadHandler(uint32 nAddress)
 	}
 	else if(nAddress >= CGIF::REGS_START && nAddress < CGIF::REGS_END)
 	{
-		nReturn = m_gif.GetRegister(nAddress);
+		if(m_mtvuEnabled && (nAddress == CGIF::GIF_STAT) && !m_gif.HasUsedPath3Mask())
+		{
+			nReturn = m_gif.GetStatFast();
+		}
+		else
+		{
+			SyncVpu1();
+			nReturn = m_gif.GetRegister(nAddress);
+		}
 	}
 	else if(nAddress >= CVif::REGS0_START && nAddress < CVif::REGS0_END)
 	{
@@ -447,7 +547,15 @@ uint32 CSubSystem::IOPortReadHandler(uint32 nAddress)
 	}
 	else if(nAddress >= CVif::REGS1_START && nAddress < CVif::REGS1_END)
 	{
-		nReturn = m_vpu1->GetVif().GetRegister(nAddress);
+		if(m_mtvuEnabled && (nAddress == CVif::VIF1_STAT) && m_vpu1->GetVif().CanFastReadStat())
+		{
+			nReturn = m_vpu1->GetVif().GetStatFast();
+		}
+		else
+		{
+			SyncVpu1();
+			nReturn = m_vpu1->GetVif().GetRegister(nAddress);
+		}
 	}
 	else if(nAddress >= 0x10008000 && nAddress <= 0x1000EFFC)
 	{
@@ -463,6 +571,7 @@ uint32 CSubSystem::IOPortReadHandler(uint32 nAddress)
 	}
 	else if(nAddress >= CVpu::EE_ADDR_VU1AREA_START && nAddress <= CVpu::EE_ADDR_VU1AREA_END)
 	{
+		SyncVpu1();
 		uint32 offset = nAddress - CVpu::EE_ADDR_VU1AREA_START;
 		nReturn = HandleVu1AreaRead(offset);
 	}
@@ -520,6 +629,7 @@ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
 	}
 	else if(nAddress >= CGIF::REGS_START && nAddress < CGIF::REGS_END)
 	{
+		SyncVpu1();
 		m_gif.SetRegister(nAddress, nData);
 	}
 	else if(nAddress >= CVif::REGS0_START && nAddress < CVif::REGS0_END)
@@ -528,6 +638,7 @@ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
 	}
 	else if(nAddress >= CVif::REGS1_START && nAddress < CVif::REGS1_END)
 	{
+		SyncVpu1();
 		m_vpu1->GetVif().SetRegister(nAddress, nData);
 	}
 	else if(nAddress >= CVif::VIF0_FIFO_START && nAddress < CVif::VIF0_FIFO_END)
@@ -536,10 +647,12 @@ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
 	}
 	else if(nAddress >= CVif::VIF1_FIFO_START && nAddress < CVif::VIF1_FIFO_END)
 	{
+		SyncVpu1();
 		m_vpu1->GetVif().SetRegister(nAddress, nData);
 	}
 	else if(nAddress >= CGIF::GIF_FIFO_START && nAddress < CGIF::GIF_FIFO_END)
 	{
+		SyncVpu1();
 		m_gif.SetRegister(nAddress, nData);
 	}
 	else if(nAddress >= 0x10007000 && nAddress <= 0x1000702F)
@@ -567,15 +680,18 @@ uint32 CSubSystem::IOPortWriteHandler(uint32 nAddress, uint32 nData)
 	}
 	else if(nAddress >= CVpu::EE_ADDR_VU1AREA_START && nAddress <= CVpu::EE_ADDR_VU1AREA_END)
 	{
+		SyncVpu1();
 		uint32 offset = nAddress - CVpu::EE_ADDR_VU1AREA_START;
 		HandleVu1AreaWrite(offset, nData);
 	}
 	else if(nAddress == CVpu::EE_ADDR_VU_FBRST)
 	{
+		SyncVpu1();
 		m_vpu1->SetFbrst((nData >> 8) & 0xF);
 	}
 	else if(nAddress == CVpu::EE_ADDR_VU_CMSAR1)
 	{
+		SyncVpu1();
 		bool validAddress = (nData & 0x7) == 0;
 		if(validAddress)
 		{
@@ -669,10 +785,163 @@ void CSubSystem::Vu0StateChanged(CVpu::VU_STATE newState)
 
 uint32 CSubSystem::Vu1MicroMemWriteHandler(uint32 address, uint32 value)
 {
+	SyncVpu1();
 	uint32 baseAddress = (address - PS2::MICROMEM1ADDR) & ~0x03;
 	*reinterpret_cast<uint32*>(m_microMem1 + baseAddress) = value;
 	m_vpu1->InvalidateMicroProgram(baseAddress, baseAddress + 4);
 	return 0;
+}
+
+uint32 CSubSystem::Vu1MicroMemReadHandler(uint32 address)
+{
+	SyncVpu1();
+	uint32 baseAddress = (address - PS2::MICROMEM1ADDR) & ~0x03;
+	return *reinterpret_cast<uint32*>(m_microMem1 + baseAddress);
+}
+
+uint32 CSubSystem::Vu1MemReadHandler(uint32 address)
+{
+	SyncVpu1();
+	uint32 baseAddress = (address - PS2::VUMEM1ADDR) & ~0x03;
+	return (*reinterpret_cast<uint32*>(m_vuMem1 + baseAddress)) >> ((address & 0x03) * 8);
+}
+
+uint32 CSubSystem::Vu1MemWriteHandler(uint32 address, uint32 value)
+{
+	SyncVpu1();
+	uint32 baseAddress = (address - PS2::VUMEM1ADDR) & ~0x03;
+	*reinterpret_cast<uint32*>(m_vuMem1 + baseAddress) = value;
+	return 0;
+}
+
+void CSubSystem::StartMtvuThread()
+{
+	m_mtvuRing.resize(MTVU_RING_SIZE);
+	m_mtvuWritePos = 0;
+	m_mtvuStop = false;
+	m_mtvuThread = std::thread([this]() { MtvuThreadProc(); });
+}
+
+void CSubSystem::StopMtvuThread()
+{
+	if(!m_mtvuThread.joinable()) return;
+	{
+		std::lock_guard<std::mutex> lock(m_mtvuMutex);
+		m_mtvuStop = true;
+	}
+	m_mtvuWorkCv.notify_one();
+	m_mtvuThread.join();
+}
+
+void CSubSystem::MtvuThreadProc()
+{
+	fesetround(FE_TOWARDZERO);
+	FpUtils::SetDenormalHandlingMode();
+
+	while(true)
+	{
+		MtvuPacket pkt{};
+		{
+			std::unique_lock<std::mutex> lock(m_mtvuMutex);
+			if(m_mtvuQueue.empty())
+			{
+				m_mtvuBusy.store(false, std::memory_order_release);
+				if(m_mtvuWaitingDone)
+				{
+					m_mtvuDoneCv.notify_all();
+				}
+				m_mtvuWorkCv.wait(lock, [this]() { return m_mtvuStop || !m_mtvuQueue.empty(); });
+				if(m_mtvuStop && m_mtvuQueue.empty())
+				{
+					break;
+				}
+			}
+			m_mtvuBusy.store(true, std::memory_order_relaxed);
+			pkt = m_mtvuQueue.front();
+			m_mtvuQueue.pop_front();
+		}
+
+		m_vpu1->GetVif().ReceiveBufferedDMA(m_mtvuRing.data() + pkt.offset, pkt.size, pkt.tagIncluded);
+		m_mtvuPending.fetch_sub(1, std::memory_order_release);
+	}
+}
+
+void CSubSystem::SyncVpu1()
+{
+	if(!m_mtvuEnabled) return;
+	if(m_mtvuPending.load(std::memory_order_acquire) == 0 && !m_mtvuBusy.load(std::memory_order_acquire))
+	{
+		m_mtvuWritePos = 0;
+		return;
+	}
+	{
+		std::unique_lock<std::mutex> lock(m_mtvuMutex);
+		m_mtvuWaitingDone = true;
+		m_mtvuDoneCv.wait(lock, [this]() {
+			return m_mtvuQueue.empty() && !m_mtvuBusy.load(std::memory_order_acquire);
+		});
+		m_mtvuWaitingDone = false;
+	}
+	m_mtvuWritePos = 0;
+}
+
+uint32 CSubSystem::ReceiveVif1Dma(uint32 address, uint32 qwc, uint32 direction, bool tagIncluded)
+{
+	if(!m_mtvuEnabled || direction != Dmac::CChannel::CHCR_DIR_FROM)
+	{
+		SyncVpu1();
+		return m_vpu1->GetVif().ReceiveDMA(address, qwc, direction, tagIncluded);
+	}
+
+	uint32 size = qwc * 0x10;
+	if(size == 0) return 0;
+
+	if(size > MTVU_RING_SIZE)
+	{
+		SyncVpu1();
+		return m_vpu1->GetVif().ReceiveDMA(address, qwc, direction, tagIncluded);
+	}
+
+	if(m_mtvuWritePos + size > MTVU_RING_SIZE)
+	{
+		SyncVpu1();
+	}
+
+	const uint8* src = nullptr;
+	uint32 srcAddr = address;
+	if(srcAddr & 0x80000000)
+	{
+		src = m_spr;
+		srcAddr &= (PS2::EE_SPR_SIZE - 1);
+	}
+	else
+	{
+		src = m_ram;
+		srcAddr &= (PS2::EE_RAM_SIZE - 1);
+	}
+
+	uint32 offset = m_mtvuWritePos;
+	memcpy(m_mtvuRing.data() + offset, src + srcAddr, size);
+	m_mtvuWritePos += size;
+
+	bool needNotify = false;
+	{
+		std::lock_guard<std::mutex> lock(m_mtvuMutex);
+		needNotify = m_mtvuQueue.empty();
+		m_mtvuQueue.push_back({offset, size, tagIncluded});
+		m_mtvuPending.fetch_add(1, std::memory_order_release);
+	}
+	if(needNotify)
+	{
+		m_mtvuWorkCv.notify_one();
+	}
+	return qwc;
+}
+
+uint32 CSubSystem::ReceiveGifDma(uint32 address, uint32 qwc, uint32 direction, bool tagIncluded)
+{
+	SyncVpu1();
+	return m_gif.ReceiveDMA(address, qwc, direction, tagIncluded);
 }
 
 uint32 CSubSystem::Vu1IoPortReadHandler(uint32 address)

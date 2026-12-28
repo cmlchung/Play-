@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">啓用音頻輸出</string>
 	<string name="pref_emu_audio_enable_output_summary">啓用音頻輸出</string>
 
-	<string name="pref_emu_audio_spublockcount_title">緩衝區大小</string>
-
 	<string name="preferences_screen_ui">界面設置</string>
 
 	<string name="preferences_ui">存儲選項</string>

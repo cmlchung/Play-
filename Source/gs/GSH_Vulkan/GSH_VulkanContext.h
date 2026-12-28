@@ -27,6 +27,22 @@ namespace GSH_Vulkan
 		VkSurfaceFormatKHR surfaceFormat = {VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
 		VkDeviceSize storageBufferAlignment = 0;
 		uint32 computeWorkgroupInvocations = 0;
+		uint32 resolutionScaleNum = 1;
+		uint32 resolutionScaleDen = 1;
+		uint32 maxResolutionScale = 8;
+		float maxPointSize = 1.0f;
+		float maxSamplerAnisotropy = 1.0f;
+		bool supportsLinearBlitRGBA8 = false;
+
+		uint32 GetPlaneCount() const
+		{
+			if(resolutionScaleDen > 1)
+			{
+				// Fractional scales (1.25x = 5/4, 1.5x = 3/2) use a 2x2 subpixel plane table (4 planes)
+				return 4;
+			}
+			return resolutionScaleNum * resolutionScaleNum;
+		}
 		Framework::Vulkan::CCommandBufferPool commandBufferPool;
 		VkQueue queue = VK_NULL_HANDLE;
 		VkDescriptorPool descriptorPool = VK_NULL_HANDLE;

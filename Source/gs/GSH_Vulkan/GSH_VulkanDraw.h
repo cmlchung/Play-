@@ -69,6 +69,7 @@ namespace GSH_Vulkan
 			uint32 clutFormat : 6;
 			uint32 framebufferFormat : 6;
 			uint32 depthbufferFormat : 6;
+			uint32 textureUseHardwareImage : 1;
 		};
 		static_assert(sizeof(PIPELINE_CAPS) <= sizeof(PipelineCapsInt), "PIPELINE_CAPS too big for PipelineCapsInt");
 
@@ -90,6 +91,7 @@ namespace GSH_Vulkan
 		virtual void SetFramebufferParams(uint32, uint32, uint32);
 		virtual void SetDepthbufferParams(uint32, uint32);
 		void SetTextureParams(uint32, uint32, uint32, uint32, uint32, uint32);
+		void SetHardwareTexture(VkDescriptorSet);
 		void SetMipParams(const MipBufs&, uint32, float, uint32);
 		void SetClutBufferOffset(uint32);
 		void SetTextureAlphaParams(uint32, uint32);
@@ -120,6 +122,7 @@ namespace GSH_Vulkan
 		struct DESCRIPTORSET_CAPS : public convertible<DescriptorSetCapsInt>
 		{
 			uint32 hasTexture : 1;
+			uint32 textureUseMemoryCopy : 1;
 			uint32 textureFormat : 6;
 			uint32 textureUseDynamicMipLOD : 1;
 			uint32 framebufferFormat : 6;
@@ -220,6 +223,7 @@ namespace GSH_Vulkan
 		uint32 m_scissorWidth = 0;
 		uint32 m_scissorHeight = 0;
 		uint32 m_clutBufferOffset = 0;
+		VkDescriptorSet m_hardwareTextureDescSet = VK_NULL_HANDLE;
 		uint32 m_memoryCopyAddress = 0;
 		uint32 m_memoryCopySize = 0;
 

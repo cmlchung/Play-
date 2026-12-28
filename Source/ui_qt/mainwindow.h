@@ -13,6 +13,9 @@
 
 #include "InputProviderQtKey.h"
 #include "InputProviderQtMouse.h"
+#ifdef HAS_SDL3
+#include "InputProviderSDL.h"
+#endif
 #include "ScreenShotUtils.h"
 
 namespace Ui
@@ -21,6 +24,10 @@ namespace Ui
 }
 
 class OutputWindow;
+class ControllerConfigDialog;
+#ifdef HAS_EMBEDDED_LOBBY
+class LobbyWidget;
+#endif
 
 #ifdef DEBUGGER_INCLUDED
 class QtDebugger;
@@ -45,6 +52,9 @@ public:
 	void BootCDROM();
 	void LoadCDROM(fs::path filePath);
 	void BootArcadeMachine(fs::path);
+#ifdef HAS_EMBEDDED_LOBBY
+	void ShowLobby();
+#endif
 	void loadState(int);
 
 #ifdef DEBUGGER_INCLUDED
@@ -81,6 +91,7 @@ private:
 	void InitVirtualMachine();
 	void SetupGsHandler();
 	void SetupSoundHandler();
+	void UpdateAudioFocusMute();
 	void SetupSaveLoadStateSlots();
 	QString GetSaveStateInfo(int);
 	void EmitOnExecutableChange();
@@ -94,10 +105,20 @@ private:
 	void UpdateGSHandlerLabel();
 	void SetupBootableView();
 	void SetupDebugger();
+	void SetupSpectateOverlay();
+	void UpdateSpectateOverlay();
+	void PositionSpectateOverlay();
+#ifdef HAS_SDL3
+	void HandleGamepadConnectionChange(bool hasGamepad, bool isStartup);
+#endif
 
 	Ui::MainWindow* ui = nullptr;
 
 	OutputWindow* m_outputwindow = nullptr;
+	QWidget* m_outputContainer = nullptr;
+#ifdef HAS_EMBEDDED_LOBBY
+	LobbyWidget* m_lobbyWidget = nullptr;
+#endif
 	QLabel* m_fpsLabel = nullptr;
 	QLabel* m_scaleFactorLabel = nullptr;
 	QLabel* m_cpuUsageLabel = nullptr;
@@ -107,12 +128,36 @@ private:
 #endif
 	ElidedLabel* m_msgLabel = nullptr;
 	QTimer* m_fpsTimer = nullptr;
+	QWidget* m_spectateOverlay = nullptr;
+	QFrame* m_spectatePill = nullptr;
+	QLabel* m_spectateHeaderLabel = nullptr;
+	QLabel* m_spectateMatchLabel = nullptr;
+	QLabel* m_spectateStallLabel = nullptr;
+	QWidget* m_spectateInputRow = nullptr;
+	QLabel* m_spectateInputDirLabel = nullptr;
+	QLabel* m_spectateInputBtnLabels[4] = {};
+	QTimer* m_spectateOverlayTimer = nullptr;
+	QString m_lastSpectateHeaderHtml;
+	QString m_lastSpectateMatchHtml;
+	QString m_lastSpectateStallHtml;
+	bool m_lastSpectateStallActive = false;
+	bool m_lastSpectateInputVisible = false;
+	bool m_spectateFastPoll = false;
+	uint32 m_lastSpectateInputMask = 0xFFFFFFFFu;
 	CContinuationChecker* m_continuationChecker = nullptr;
 	CPS2VM* m_virtualMachine = nullptr;
 	bool m_deactivatePause = false;
 	bool m_pauseFocusLost = true;
+	bool m_muteFocusLost = true;
+	bool m_audioOutputEnabled = false;
+	std::string m_audioOutputDevice;
 	std::shared_ptr<CInputProviderQtKey> m_qtKeyInputProvider;
 	std::shared_ptr<CInputProviderQtMouse> m_qtMouseInputProvider;
+#ifdef HAS_SDL3
+	std::shared_ptr<CInputProviderSDL> m_sdlInputProvider;
+	CInputProviderSDL::OnGamepadConnectionChangedConnection m_onGamepadConnectionChanged;
+	ControllerConfigDialog* m_activeControllerDialog = nullptr;
+#endif
 	LastOpenCommand m_lastOpenCommand;
 	fs::path m_lastPath;
 
@@ -132,6 +177,9 @@ private:
 protected:
 	void closeEvent(QCloseEvent*) Q_DECL_OVERRIDE;
 	void changeEvent(QEvent*) Q_DECL_OVERRIDE;
+	void moveEvent(QMoveEvent*) Q_DECL_OVERRIDE;
+	void resizeEvent(QResizeEvent*) Q_DECL_OVERRIDE;
+	void hideEvent(QHideEvent*) Q_DECL_OVERRIDE;
 
 signals:
 	void onExecutableChange();
@@ -165,6 +213,9 @@ private slots:
 	void on_actionToggleFullscreen_triggered();
 	void on_actionCapture_Screen_triggered();
 	void HandleOnExecutableChange();
+#ifdef HAS_EMBEDDED_LOBBY
+	void on_actionGSD_Lobby_triggered();
+#endif
 	void on_actionList_Bootables_triggered();
 };
 

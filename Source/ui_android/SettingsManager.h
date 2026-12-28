@@ -12,6 +12,8 @@ public:
 	void SetPreferenceBoolean(const std::string&, bool);
 	int GetPreferenceInteger(const std::string&);
 	void SetPreferenceInteger(const std::string&, int);
+	std::string GetPreferenceString(const std::string&);
+	void SetPreferenceString(const std::string&, const std::string&);
 
 private:
 };

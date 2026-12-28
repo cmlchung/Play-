@@ -14,6 +14,13 @@ bool CVuBasicBlock::IsLinkable() const
 	return m_isLinkable;
 }
 
+uint64 CVuBasicBlock::GetCacheExtraFlags() const
+{
+	auto arch = static_cast<const CMA_VU*>(m_context.m_pArch);
+	return CBasicBlock::GetCacheExtraFlags() |
+	       (static_cast<uint64>(arch->GetVuMemAddressMask() & 0xFFFFu) << 35);
+}
+
 void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 {
 	CompileProlog(jitter);
@@ -41,7 +48,12 @@ void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 	std::vector<uint32> hints;
 	hints.resize(maxInstructions);
 
-	ComputeSkipFlagsHints(fmacPipelineInfo.stallDelays, hints);
+	if((m_blockCompileHints & VUShared::COMPILEHINT_SKIP_FMAC_UPDATE) == 0)
+	{
+		ComputeSkipFlagsHints(fmacPipelineInfo.stallDelays, hints);
+	}
+
+	bool skipPipeTime = (m_blockCompileHints & VUShared::COMPILEHINT_SKIP_PIPE_TIME) != 0;
 
 	uint32 relativePipeTime = 0;
 	uint32 instructionIndex = 0;
@@ -73,7 +85,7 @@ void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 
 		bool loIsXgKick = (opcodeLo & ~(0x1F << 11)) == 0x800006FC;
 
-		if(extraPipeTimeIndex < 3)
+		if(!skipPipeTime && (extraPipeTimeIndex < 3))
 		{
 			uint128 stallMask = {};
 			auto setStallBits = [&stallMask](unsigned int regId, unsigned int dest) {
@@ -88,6 +100,7 @@ void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 			setStallBits(loOps.readF1, loOps.readElemF1);
 			for(int32 i = extraPipeTimeIndex; i < 3; i++)
 			{
+				int32 nonZeroWords = 0;
 				for(int32 stallIdx = 0; stallIdx < 4; stallIdx++)
 				{
 					if(stallMask.nV[stallIdx] != 0)
@@ -95,21 +108,29 @@ void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 						jitter->PushRel(offsetof(CMIPS, m_State.pipeFmacWrite[i].nV[stallIdx]));
 						jitter->PushCst(stallMask.nV[stallIdx]);
 						jitter->And();
-						jitter->PushCst(0);
-						jitter->BeginIf(Jitter::CONDITION_NE);
+						if(nonZeroWords > 0)
 						{
-							//Clear writes
-							jitter->MD_PushCstExpandW(0U);
-							jitter->MD_PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[i]));
-
-							//Increment pipe time
-							jitter->PushRel(offsetof(CMIPS, m_State.pipeTime));
-							jitter->PushCst(1);
-							jitter->Add();
-							jitter->PullRel(offsetof(CMIPS, m_State.pipeTime));
+							jitter->Or();
 						}
-						jitter->EndIf();
+						nonZeroWords++;
 					}
+				}
+				if(nonZeroWords > 0)
+				{
+					jitter->PushCst(0);
+					jitter->BeginIf(Jitter::CONDITION_NE);
+					{
+						//Clear writes
+						jitter->MD_PushCstExpandW(0U);
+						jitter->MD_PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[i]));
+
+						//Increment pipe time
+						jitter->PushRel(offsetof(CMIPS, m_State.pipeTime));
+						jitter->PushCst(1);
+						jitter->Add();
+						jitter->PullRel(offsetof(CMIPS, m_State.pipeTime));
+					}
+					jitter->EndIf();
 				}
 			}
 
@@ -374,69 +395,115 @@ void CVuBasicBlock::CompileRange(CMipsJitter* jitter)
 
 	assert(!hasPendingXgKick);
 
-	//Increment pipeTime
+	if(!skipPipeTime)
 	{
-		jitter->PushRel(offsetof(CMIPS, m_State.pipeTime));
-		jitter->PushCst(relativePipeTime);
-		jitter->Add();
-		jitter->PullRel(offsetof(CMIPS, m_State.pipeTime));
-	}
-
-	for(int32 i = extraPipeTimeIndex; i < 3; i++)
-	{
-		//Clear unused writes
-		//TODO: Find a way to push that to the next block (would become index 0 of next block)
-		jitter->MD_PushCstExpandW(0U);
-		jitter->MD_PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[i]));
-	}
-
-	//Dump out any register writes that will occur outside of this block
-	for(int32 extraPipeTime = 0; extraPipeTime < 3; extraPipeTime++)
-	{
-		uint32 pipeTime = relativePipeTime + extraPipeTime;
-		uint128 stall = {};
-		for(int32 stallIdx = 0; stallIdx < 128; stallIdx++)
+		//Increment pipeTime
 		{
-			int regId = stallIdx / 4;
-			int field = stallIdx & 0x3;
-			if(fmacPipelineInfo.regWriteTimes[regId][field] > pipeTime)
+			jitter->PushRel(offsetof(CMIPS, m_State.pipeTime));
+			jitter->PushCst(relativePipeTime);
+			jitter->Add();
+			jitter->PullRel(offsetof(CMIPS, m_State.pipeTime));
+		}
+
+		for(int32 i = extraPipeTimeIndex; i < 3; i++)
+		{
+			//Clear unused writes
+			//TODO: Find a way to push that to the next block (would become index 0 of next block)
+			jitter->MD_PushCstExpandW(0U);
+			jitter->MD_PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[i]));
+		}
+
+		//Dump out any register writes that will occur outside of this block
+		for(int32 extraPipeTime = 0; extraPipeTime < 3; extraPipeTime++)
+		{
+			uint32 pipeTime = relativePipeTime + extraPipeTime;
+			uint128 stall = {};
+			for(int32 stallIdx = 0; stallIdx < 128; stallIdx++)
 			{
-				stall.nV[stallIdx / 32] |= (1 << (stallIdx & 0x1F));
+				int regId = stallIdx / 4;
+				int field = stallIdx & 0x3;
+				if(fmacPipelineInfo.regWriteTimes[regId][field] > pipeTime)
+				{
+					stall.nV[stallIdx / 32] |= (1 << (stallIdx & 0x1F));
+				}
+			}
+			for(int32 i = 0; i < 4; i++)
+			{
+				if(stall.nV[i] != 0)
+				{
+					jitter->PushCst(stall.nV[i]);
+					jitter->PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[extraPipeTime].nV[i]));
+				}
 			}
 		}
-		for(int32 i = 0; i < 4; i++)
-		{
-			if(stall.nV[i] != 0)
-			{
-				jitter->PushCst(stall.nV[i]);
-				jitter->PullRel(offsetof(CMIPS, m_State.pipeFmacWrite[extraPipeTime].nV[i]));
-			}
-		}
 	}
 
-	bool loopsOnItself = [&]() {
-		if(m_begin == m_end)
-		{
-			return false;
-		}
-		uint32 branchInstAddr = m_end - 0xC;
-		uint32 inst = m_context.m_pMemoryMap->GetInstruction(branchInstAddr);
-		if(m_context.m_pArch->IsInstructionBranch(&m_context, branchInstAddr, inst) != MIPS_BRANCH_NORMAL)
-		{
-			return false;
-		}
-		uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, branchInstAddr, inst);
-		if(target == MIPS_INVALID_PC)
-		{
-			return false;
-		}
-		return target == m_begin;
-	}();
+	bool loopsOnItself = ComputeLoopsOnItself();
 
 	jitter->PushCst(integerTrailingDelayInfo.regIndex);
 	jitter->PullRel(offsetof(CMIPS, m_State.savedNextBlockIntRegIdx));
 
 	CompileEpilog(jitter, loopsOnItself && m_isLinkable);
+}
+
+bool CVuBasicBlock::ComputeLoopsOnItself() const
+{
+	if(IsEmpty() || ((m_end - m_begin) < 0xC))
+	{
+		return false;
+	}
+	uint32 branchInstAddr = m_end - 0xC;
+	uint32 inst = m_context.m_pMemoryMap->GetInstruction(branchInstAddr);
+	if(m_context.m_pArch->IsInstructionBranch(&m_context, branchInstAddr, inst) != MIPS_BRANCH_NORMAL)
+	{
+		return false;
+	}
+	uint32 target = m_context.m_pArch->GetInstructionEffectiveAddress(&m_context, branchInstAddr, inst);
+	if(target == MIPS_INVALID_PC)
+	{
+		return false;
+	}
+	return target == m_begin;
+}
+
+CBasicBlock::EPILOG_BRANCH_TYPE CVuBasicBlock::ComputeEpilogBranchType() const
+{
+	if(IsEmpty() || !m_isLinkable)
+	{
+		return EPILOG_BRANCH_TYPE::CONDITIONAL;
+	}
+
+	bool hasDirect = false;
+	bool hasIndirect = false;
+	uint32 branchCount = 0;
+
+	for(uint32 addr = m_begin; addr <= m_end; addr += 8)
+	{
+		uint32 opcodeLo = m_context.m_pMemoryMap->GetInstruction(addr);
+		uint32 opcodeHi = m_context.m_pMemoryMap->GetInstruction(addr + 4);
+		if(opcodeHi & VUShared::VU_UPPEROP_BIT_I) continue;
+
+		uint32 id = (opcodeLo >> 25) & 0x7Fu;
+		if(id == 0x20u || id == 0x21u) // B, BAL
+		{
+			hasDirect = true;
+			branchCount++;
+		}
+		else if(id == 0x24u || id == 0x25u) // JR, JALR
+		{
+			hasIndirect = true;
+			branchCount++;
+		}
+		else if((id >= 0x28u) && (id < 0x30u)) // Conditional branches
+		{
+			return EPILOG_BRANCH_TYPE::CONDITIONAL;
+		}
+	}
+
+	if(branchCount > 1) return EPILOG_BRANCH_TYPE::CONDITIONAL;
+	if(hasDirect) return EPILOG_BRANCH_TYPE::ALWAYS_DIRECT;
+	if(hasIndirect) return EPILOG_BRANCH_TYPE::ALWAYS_INDIRECT;
+	return EPILOG_BRANCH_TYPE::NONE;
 }
 
 bool CVuBasicBlock::IsConditionalBranch(uint32 opcodeLo)

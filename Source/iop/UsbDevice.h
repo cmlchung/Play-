@@ -14,6 +14,7 @@ namespace Iop
 
 		virtual uint16 GetId() const = 0;
 		virtual const char* GetLldName() const = 0;
+		virtual bool MatchesFallbackLld(const char*) const { return false; }
 
 		virtual void SaveState(CRegisterState&) const {};
 		virtual void LoadState(const CRegisterState&){};

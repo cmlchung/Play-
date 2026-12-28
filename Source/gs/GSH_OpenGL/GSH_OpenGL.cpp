@@ -93,6 +93,7 @@ void CGSH_OpenGL::ReleaseImpl()
 {
 	ResetImpl();
 
+	ReleaseSamplers();
 	m_paletteCache.clear();
 	m_shaders.clear();
 	m_presentProgram.reset();
@@ -118,6 +119,7 @@ void CGSH_OpenGL::ResetImpl()
 	m_vertexBuffer.clear();
 	m_renderState.isValid = false;
 	m_validGlState = 0;
+	InvalidateBoundTextures();
 	m_nVtxCount = 0;
 	m_drawingToDepth = false;
 	m_primitiveType = PRIM_INVALID;
@@ -160,7 +162,7 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 
 		if(!framebuffer && (dispLayer.bufWidth != 0))
 		{
-			framebuffer = FramebufferPtr(new CFramebuffer(dispLayer.bufPtr, dispLayer.bufWidth, FRAMEBUFFER_HEIGHT, dispLayer.psm, m_fbScale, m_multisampleEnabled));
+			framebuffer = FramebufferPtr(new CFramebuffer(dispLayer.bufPtr, dispLayer.bufWidth, FRAMEBUFFER_HEIGHT, dispLayer.psm, m_fbScaleNum, m_fbScaleDen, m_multisampleEnabled));
 			m_framebuffers.push_back(framebuffer);
 			PopulateFramebuffer(framebuffer);
 		}
@@ -171,7 +173,7 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 		CommitFramebufferDirtyPages(framebuffer, 0, dispLayer.height);
 		if(m_multisampleEnabled)
 		{
-			ResolveFramebufferMultisample(framebuffer, m_fbScale);
+			ResolveFramebufferMultisample(framebuffer);
 		}
 	}
 
@@ -198,6 +200,7 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 		glDisable(GL_BLEND);
 		glDisable(GL_DEPTH_TEST);
 
+		glBindSampler(0, 0);
 		glActiveTexture(GL_TEXTURE1);
 		glBindTexture(GL_TEXTURE_2D, 0);
 
@@ -208,6 +211,7 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_RED);
+		InvalidateBoundTextures();
 
 		glUseProgram(*m_presentProgram);
 
@@ -216,6 +220,27 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 
 		assert(m_presentTexCoordScaleUniform != -1);
 		glUniform2f(m_presentTexCoordScaleUniform, u1, v1);
+
+		if(m_presentPostProcessModeUniform != -1)
+		{
+			glUniform1i(m_presentPostProcessModeUniform, m_postProcessMode);
+		}
+		if(m_presentTexSizeUniform != -1)
+		{
+			glUniform2f(m_presentTexSizeUniform,
+			            static_cast<float>(framebuffer->m_scaledWidth),
+			            static_cast<float>(framebuffer->m_scaledHeight));
+		}
+		if(m_presentVpSizeUniform != -1)
+		{
+			glUniform2f(m_presentVpSizeUniform,
+			            static_cast<float>(presentationViewport.width > 1 ? presentationViewport.width : 1),
+			            static_cast<float>(presentationViewport.height > 1 ? presentationViewport.height : 1));
+		}
+		if(m_presentUvMaxUniform != -1)
+		{
+			glUniform2f(m_presentUvMaxUniform, u1, v1);
+		}
 
 		glBindBuffer(GL_ARRAY_BUFFER, m_presentVertexBuffer);
 		glBindVertexArray(m_presentVertexArray);
@@ -235,7 +260,7 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 		for(const auto& framebuffer : m_framebuffers)
 		{
 			glBindTexture(GL_TEXTURE_2D, framebuffer->m_texture);
-			DumpTexture(framebuffer->m_width * m_fbScale, framebuffer->m_height * m_fbScale, framebuffer->m_basePtr);
+			DumpTexture(framebuffer->m_scaledWidth, framebuffer->m_scaledHeight, framebuffer->m_basePtr);
 		}
 		glBindTexture(GL_TEXTURE_2D, 0);
 	}
@@ -272,8 +297,11 @@ void CGSH_OpenGL::NotifyPreferencesChangedImpl()
 
 void CGSH_OpenGL::LoadPreferences()
 {
-	m_fbScale = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSH_OPENGL_RESOLUTION_FACTOR);
+	const auto scale = DecodeResolutionScale(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSH_OPENGL_RESOLUTION_FACTOR));
+	m_fbScaleNum = scale.num;
+	m_fbScaleDen = scale.den;
 	m_forceBilinearTextures = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSH_OPENGL_FORCEBILINEARTEXTURES);
+	m_postProcessMode = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE);
 }
 
 void CGSH_OpenGL::InitializeRC()
@@ -290,6 +318,10 @@ void CGSH_OpenGL::InitializeRC()
 	m_presentVertexArray = GeneratePresentVertexArray();
 	m_presentTextureUniform = glGetUniformLocation(*m_presentProgram, "g_texture");
 	m_presentTexCoordScaleUniform = glGetUniformLocation(*m_presentProgram, "g_texCoordScale");
+	m_presentPostProcessModeUniform = glGetUniformLocation(*m_presentProgram, "g_postProcessMode");
+	m_presentTexSizeUniform = glGetUniformLocation(*m_presentProgram, "g_texSize");
+	m_presentVpSizeUniform = glGetUniformLocation(*m_presentProgram, "g_vpSize");
+	m_presentUvMaxUniform = glGetUniformLocation(*m_presentProgram, "g_uvMax");
 
 	m_copyToFbProgram = GenerateCopyToFbProgram();
 	m_copyToFbTexture = Framework::OpenGl::CTexture::Create();
@@ -304,13 +336,76 @@ void CGSH_OpenGL::InitializeRC()
 	m_vertexParamsBuffer = GenerateUniformBlockBuffer(sizeof(VERTEXPARAMS));
 	m_fragmentParamsBuffer = GenerateUniformBlockBuffer(sizeof(FRAGMENTPARAMS));
 
+	InitSamplers();
+	InvalidateBoundTextures();
+
 	PresentBackbuffer();
 
 	CHECKGLERROR();
 }
 
+void CGSH_OpenGL::InitSamplers()
+{
+	ReleaseSamplers();
+	glGenSamplers(static_cast<GLsizei>(m_samplers.size()), m_samplers.data());
+	for(uint32 i = 0; i < static_cast<uint32>(m_samplers.size()); i++)
+	{
+		GLenum minFilter = (i & 1u) ? GL_LINEAR : GL_NEAREST;
+		GLenum magFilter = (i & 2u) ? GL_LINEAR : GL_NEAREST;
+		GLenum wrapS = (i & 4u) ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+		GLenum wrapT = (i & 8u) ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+		glSamplerParameteri(m_samplers[i], GL_TEXTURE_MIN_FILTER, minFilter);
+		glSamplerParameteri(m_samplers[i], GL_TEXTURE_MAG_FILTER, magFilter);
+		glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_S, wrapS);
+		glSamplerParameteri(m_samplers[i], GL_TEXTURE_WRAP_T, wrapT);
+	}
+	CHECKGLERROR();
+}
+
+void CGSH_OpenGL::ReleaseSamplers()
+{
+	if(m_samplers[0] != 0)
+	{
+		glBindSampler(0, 0);
+		glDeleteSamplers(static_cast<GLsizei>(m_samplers.size()), m_samplers.data());
+		m_samplers.fill(0);
+	}
+	m_boundSampler0 = 0;
+}
+
+uint32 CGSH_OpenGL::GetSamplerIndex(GLenum minFilter, GLenum magFilter, GLenum wrapS, GLenum wrapT) const
+{
+	uint32 idx = 0;
+	if(minFilter == GL_LINEAR) idx |= 1u;
+	if(magFilter == GL_LINEAR) idx |= 2u;
+	if(wrapS == GL_CLAMP_TO_EDGE) idx |= 4u;
+	if(wrapT == GL_CLAMP_TO_EDGE) idx |= 8u;
+	return idx;
+}
+
+void CGSH_OpenGL::InvalidateBoundTextures()
+{
+	m_boundTexture0 = 0;
+	m_boundTexture1 = 0;
+	m_boundSampler0 = 0;
+	m_boundTex0SwizzleValid = false;
+	m_boundTex0AlphaAsIndex = false;
+}
+
 void CGSH_OpenGL::CheckExtensions()
 {
+	GLint major = 0, minor = 0;
+	glGetIntegerv(GL_MAJOR_VERSION, &major);
+	glGetIntegerv(GL_MINOR_VERSION, &minor);
+	bool hasClipControlExtension = false;
+#ifdef GLES_COMPATIBILITY
+	m_isGles31OrHigher = (major > 3) || (major == 3 && minor >= 1);
+	m_hasTextureGather = m_isGles31OrHigher;
+#else
+	m_hasTextureGather = (major > 4) || (major == 4 && minor >= 0);
+	hasClipControlExtension = (major > 4) || (major == 4 && minor >= 5);
+#endif
+
 	GLint numExtensions = 0;
 	glGetIntegerv(GL_NUM_EXTENSIONS, &numExtensions);
 	for(GLint i = 0; i < numExtensions; i++)
@@ -324,6 +419,32 @@ void CGSH_OpenGL::CheckExtensions()
 		{
 			m_hasFramebufferFetchDepthExtension = true;
 		}
+		else if(!strcmp(extensionName, "GL_ARB_clip_control") || !strcmp(extensionName, "GL_EXT_clip_control"))
+		{
+			hasClipControlExtension = true;
+		}
+	}
+
+	m_hasClipControl = false;
+	if(hasClipControlExtension)
+	{
+#if defined(_WIN32) || defined(USE_GLEW)
+		if(glClipControl != nullptr)
+		{
+			glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+			m_hasClipControl = true;
+		}
+#elif defined(__ANDROID__) || (defined(GLES_COMPATIBILITY) && !defined(__APPLE__) && !defined(__EMSCRIPTEN__))
+		using PFNGLCLIPCONTROLEXTPROC = void (*)(GLenum origin, GLenum depth);
+		constexpr GLenum CLIP_LOWER_LEFT_EXT = 0x8CA1;
+		constexpr GLenum CLIP_ZERO_TO_ONE_EXT = 0x935F;
+		auto glClipControlExt = reinterpret_cast<PFNGLCLIPCONTROLEXTPROC>(eglGetProcAddress("glClipControlEXT"));
+		if(glClipControlExt != nullptr)
+		{
+			glClipControlExt(CLIP_LOWER_LEFT_EXT, CLIP_ZERO_TO_ONE_EXT);
+			m_hasClipControl = true;
+		}
+#endif
 	}
 }
 
@@ -560,7 +681,7 @@ void CGSH_OpenGL::SetRenderingContext(uint64 primReg)
 
 	auto shaderCaps = make_convertible<SHADERCAPS>(0);
 	FillShaderCapsFromTexture(shaderCaps, tex0Reg, tex1Reg, texAReg, clampReg);
-	FillShaderCapsFromTest(shaderCaps, testReg);
+	FillShaderCapsFromTest(shaderCaps, testReg, frameReg);
 	FillShaderCapsFromAlpha(shaderCaps, prim.nAlpha != 0, alphaReg);
 
 	if(prim.nFog)
@@ -579,7 +700,7 @@ void CGSH_OpenGL::SetRenderingContext(uint64 primReg)
 	if(m_renderState.isValid)
 	{
 		if(m_renderState.isTextureStateValid && m_renderState.isFramebufferStateValid &&
-		   (static_cast<uint32>(m_renderState.shaderCaps) == static_cast<uint32>(shaderCaps)) &&
+		   (static_cast<ShaderCapsInt>(m_renderState.shaderCaps) == static_cast<ShaderCapsInt>(shaderCaps)) &&
 		   (m_renderState.primReg == primReg) &&
 		   (m_renderState.alphaReg == alphaReg) &&
 		   (m_renderState.testReg == testReg) &&
@@ -605,7 +726,7 @@ void CGSH_OpenGL::SetRenderingContext(uint64 primReg)
 	//--------------------------------------------------------
 	uint64 prevPrimValue = m_renderState.isValid ? m_renderState.primReg : 0;
 	auto prevPrim = make_convertible<PRMODE>(prevPrimValue);
-	bool shaderChanged = !m_renderState.isValid || (static_cast<uint32>(m_renderState.shaderCaps) != static_cast<uint32>(shaderCaps));
+	bool shaderChanged = !m_renderState.isValid || (static_cast<ShaderCapsInt>(m_renderState.shaderCaps) != static_cast<ShaderCapsInt>(shaderCaps));
 	bool primChanged = !m_renderState.isValid || (m_renderState.primReg != primReg);
 	bool blendEnableChanged = primChanged && !m_hasFramebufferFetchExtension && ((!m_renderState.isValid) || (prevPrim.nAlpha != prim.nAlpha));
 	bool alphaChanged = !m_renderState.isValid || (m_renderState.alphaReg != alphaReg);
@@ -929,20 +1050,29 @@ void CGSH_OpenGL::SetupTestFunctions(uint64 testReg)
 	{
 		unsigned int nFunc = GL_NEVER;
 
-		switch(test.nDepthMethod)
+		if(RequiresAlphaTestDepthTest_DepthFetch(test))
 		{
-		case DEPTH_TEST_NEVER:
-			nFunc = GL_NEVER;
-			break;
-		case DEPTH_TEST_ALWAYS:
+			//Depth test is handled manually in the fragment shader via gl_LastFragDepthARM
+			//so writing gl_FragDepth = dstDepth on FBONLY/RGBONLY isn't rejected by GL_GREATER.
 			nFunc = GL_ALWAYS;
-			break;
-		case DEPTH_TEST_GEQUAL:
-			nFunc = GL_GEQUAL;
-			break;
-		case DEPTH_TEST_GREATER:
-			nFunc = GL_GREATER;
-			break;
+		}
+		else
+		{
+			switch(test.nDepthMethod)
+			{
+			case DEPTH_TEST_NEVER:
+				nFunc = GL_NEVER;
+				break;
+			case DEPTH_TEST_ALWAYS:
+				nFunc = GL_ALWAYS;
+				break;
+			case DEPTH_TEST_GEQUAL:
+				nFunc = GL_GEQUAL;
+				break;
+			case DEPTH_TEST_GREATER:
+				nFunc = GL_GREATER;
+				break;
+			}
 		}
 
 		glDepthFunc(nFunc);
@@ -1016,9 +1146,13 @@ void CGSH_OpenGL::SetupFramebuffer(uint64 frameReg, uint64 zbufReg, uint64 sciss
 	auto framebuffer = FindFramebuffer(frame);
 	if(!framebuffer)
 	{
-		framebuffer = FramebufferPtr(new CFramebuffer(frame.GetBasePtr(), frame.GetWidth(), FRAMEBUFFER_HEIGHT, frame.nPsm, m_fbScale, m_multisampleEnabled));
+		framebuffer = FramebufferPtr(new CFramebuffer(frame.GetBasePtr(), frame.GetWidth(), FRAMEBUFFER_HEIGHT, frame.nPsm, m_fbScaleNum, m_fbScaleDen, m_multisampleEnabled));
 		m_framebuffers.push_back(framebuffer);
 		PopulateFramebuffer(framebuffer);
+	}
+	else if(framebuffer->m_psm != frame.nPsm)
+	{
+		framebuffer->m_psm = frame.nPsm;
 	}
 
 	CommitFramebufferDirtyPages(framebuffer, scissor.scay0, scissor.scay1);
@@ -1026,7 +1160,7 @@ void CGSH_OpenGL::SetupFramebuffer(uint64 frameReg, uint64 zbufReg, uint64 sciss
 	auto depthbuffer = FindDepthbuffer(zbuf, frame);
 	if(!depthbuffer)
 	{
-		depthbuffer = DepthbufferPtr(new CDepthbuffer(zbuf.GetBasePtr(), frame.GetWidth(), FRAMEBUFFER_HEIGHT, zbuf.nPsm, m_fbScale, m_multisampleEnabled));
+		depthbuffer = DepthbufferPtr(new CDepthbuffer(zbuf.GetBasePtr(), frame.GetWidth(), FRAMEBUFFER_HEIGHT, zbuf.nPsm, m_fbScaleNum, m_fbScaleDen, m_multisampleEnabled));
 		m_depthbuffers.push_back(depthbuffer);
 	}
 
@@ -1097,9 +1231,11 @@ bool CGSH_OpenGL::RequiresAlphaTestDepthTest_DepthFetch(const TEST& test) const
 {
 	if(!m_hasFramebufferFetchDepthExtension) return false;
 	//If alpha test is not enabled, bail
-	if(!test.nAlphaEnabled) return false;
+	if(!test.nAlphaEnabled || !m_alphaTestingEnabled) return false;
+	//If alpha test is NEVER + FBONLY/RGBONLY, SetupDepthBuffer disables depth writes directly
+	if((test.nAlphaMethod == ALPHA_TEST_NEVER) && (test.nAlphaFail != ALPHA_TEST_FAIL_KEEP)) return false;
 	//If depth test not enabled, bail
-	if(!test.nDepthEnabled) return false;
+	if(!test.nDepthEnabled || !m_depthTestingEnabled) return false;
 	//If depth test doesn't need depth value to compare, bail
 	if(!((test.nDepthMethod == DEPTH_TEST_GEQUAL) || (test.nDepthMethod == DEPTH_TEST_GREATER))) return false;
 	//If alpha test doesn't discard depth (independently of other channels), bail
@@ -1172,9 +1308,10 @@ void CGSH_OpenGL::FillShaderCapsFromTexture(SHADERCAPS& shaderCaps, const uint64
 	shaderCaps.texFunction = tex0.nFunction;
 }
 
-void CGSH_OpenGL::FillShaderCapsFromTest(SHADERCAPS& shaderCaps, const uint64& testReg)
+void CGSH_OpenGL::FillShaderCapsFromTest(SHADERCAPS& shaderCaps, const uint64& testReg, const uint64& frameReg)
 {
 	auto test = make_convertible<TEST>(testReg);
+	auto frame = make_convertible<FRAME>(frameReg);
 
 	if(test.nAlphaEnabled)
 	{
@@ -1207,7 +1344,7 @@ void CGSH_OpenGL::FillShaderCapsFromTest(SHADERCAPS& shaderCaps, const uint64& t
 		shaderCaps.hasAlphaTest = 0;
 	}
 
-	shaderCaps.hasDestAlphaTest = test.nDestAlphaEnabled;
+	shaderCaps.hasDestAlphaTest = (frame.nPsm != PSMCT24) ? test.nDestAlphaEnabled : 0;
 	shaderCaps.destAlphaTestRef = test.nDestAlphaMode;
 }
 
@@ -1728,6 +1865,7 @@ void CGSH_OpenGL::DoRenderPass()
 	{
 		glBindBuffer(GL_UNIFORM_BUFFER, m_vertexParamsBuffer);
 		glBufferData(GL_UNIFORM_BUFFER, sizeof(VERTEXPARAMS), &m_vertexParams, GL_STREAM_DRAW);
+		glBindBufferBase(GL_UNIFORM_BUFFER, 0, m_vertexParamsBuffer);
 		CHECKGLERROR();
 		m_validGlState |= GLSTATE_VERTEX_PARAMS;
 	}
@@ -1736,6 +1874,7 @@ void CGSH_OpenGL::DoRenderPass()
 	{
 		glBindBuffer(GL_UNIFORM_BUFFER, m_fragmentParamsBuffer);
 		glBufferData(GL_UNIFORM_BUFFER, sizeof(FRAGMENTPARAMS), &m_fragmentParams, GL_STREAM_DRAW);
+		glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_fragmentParamsBuffer);
 		CHECKGLERROR();
 		m_validGlState |= GLSTATE_FRAGMENT_PARAMS;
 	}
@@ -1748,15 +1887,18 @@ void CGSH_OpenGL::DoRenderPass()
 
 	if((m_validGlState & GLSTATE_VIEWPORT) == 0)
 	{
-		glViewport(0, 0, m_renderState.viewportWidth * m_fbScale, m_renderState.viewportHeight * m_fbScale);
+		glViewport(0, 0, ScaleFbCoord(m_renderState.viewportWidth), ScaleFbCoord(m_renderState.viewportHeight));
 		m_validGlState |= GLSTATE_VIEWPORT;
 	}
 
 	if((m_validGlState & GLSTATE_SCISSOR) == 0)
 	{
+		const uint32 scX0 = ScaleFbCoord(m_renderState.scissorX);
+		const uint32 scY0 = ScaleFbCoord(m_renderState.scissorY);
+		const uint32 scX1 = ScaleFbCoordCeil(m_renderState.scissorX + m_renderState.scissorWidth);
+		const uint32 scY1 = ScaleFbCoordCeil(m_renderState.scissorY + m_renderState.scissorHeight);
 		glEnable(GL_SCISSOR_TEST);
-		glScissor(m_renderState.scissorX * m_fbScale, m_renderState.scissorY * m_fbScale,
-		          m_renderState.scissorWidth * m_fbScale, m_renderState.scissorHeight * m_fbScale);
+		glScissor(scX0, scY0, (scX1 > scX0) ? (scX1 - scX0) : 0, (scY1 > scY0) ? (scY1 - scY0) : 0);
 		m_validGlState |= GLSTATE_SCISSOR;
 	}
 
@@ -1788,20 +1930,40 @@ void CGSH_OpenGL::DoRenderPass()
 
 	if((m_validGlState & GLSTATE_TEXTURE) == 0)
 	{
-		glActiveTexture(GL_TEXTURE0);
-		glBindTexture(GL_TEXTURE_2D, m_renderState.texture0Handle);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, m_renderState.texture0MinFilter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, m_renderState.texture0MagFilter);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, m_renderState.texture0WrapS);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, m_renderState.texture0WrapT);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, m_renderState.texture0AlphaAsIndex ? GL_ALPHA : GL_RED);
+		const bool tex0Changed = (m_renderState.texture0Handle != m_boundTexture0);
+		const bool swizzleChanged = (m_renderState.texture0Handle != 0) &&
+		                            (tex0Changed || !m_boundTex0SwizzleValid || (m_renderState.texture0AlphaAsIndex != m_boundTex0AlphaAsIndex));
+		if(tex0Changed || swizzleChanged)
+		{
+			glActiveTexture(GL_TEXTURE0);
+			if(tex0Changed)
+			{
+				glBindTexture(GL_TEXTURE_2D, m_renderState.texture0Handle);
+				m_boundTexture0 = m_renderState.texture0Handle;
+			}
+			if(swizzleChanged)
+			{
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, m_renderState.texture0AlphaAsIndex ? GL_ALPHA : GL_RED);
+				m_boundTex0SwizzleValid = true;
+				m_boundTex0AlphaAsIndex = m_renderState.texture0AlphaAsIndex;
+			}
+		}
 
-		glActiveTexture(GL_TEXTURE1);
-		glBindTexture(GL_TEXTURE_2D, m_renderState.texture1Handle);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		GLuint sampler0 = m_samplers[GetSamplerIndex(
+		    m_renderState.texture0MinFilter, m_renderState.texture0MagFilter,
+		    m_renderState.texture0WrapS, m_renderState.texture0WrapT)];
+		if(sampler0 != m_boundSampler0)
+		{
+			glBindSampler(0, sampler0);
+			m_boundSampler0 = sampler0;
+		}
+
+		if(m_renderState.texture1Handle != m_boundTexture1)
+		{
+			glActiveTexture(GL_TEXTURE1);
+			glBindTexture(GL_TEXTURE_2D, m_renderState.texture1Handle);
+			m_boundTexture1 = m_renderState.texture1Handle;
+		}
 
 		m_validGlState |= GLSTATE_TEXTURE;
 	}
@@ -1812,13 +1974,14 @@ void CGSH_OpenGL::DoRenderPass()
 		m_validGlState |= GLSTATE_FRAMEBUFFER;
 	}
 
-	glBindBufferBase(GL_UNIFORM_BUFFER, 0, m_vertexParamsBuffer);
-	glBindBufferBase(GL_UNIFORM_BUFFER, 1, m_fragmentParamsBuffer);
+	if((m_validGlState & GLSTATE_VAO) == 0)
+	{
+		glBindVertexArray(m_primVertexArray);
+		glBindBuffer(GL_ARRAY_BUFFER, m_primBuffer);
+		m_validGlState |= GLSTATE_VAO;
+	}
 
-	glBindBuffer(GL_ARRAY_BUFFER, m_primBuffer);
 	glBufferData(GL_ARRAY_BUFFER, sizeof(PRIM_VERTEX) * m_vertexBuffer.size(), m_vertexBuffer.data(), GL_STREAM_DRAW);
-
-	glBindVertexArray(m_primVertexArray);
 
 	GLenum primitiveMode = GL_NONE;
 	switch(m_primitiveType)
@@ -1887,10 +2050,14 @@ void CGSH_OpenGL::DrawToDepth(unsigned int primitiveType, uint64 primReg)
 void CGSH_OpenGL::CopyToFb(
     int32 srcX0, int32 srcY0, int32 srcX1, int32 srcY1,
     int32 srcWidth, int32 srcHeight,
-    int32 dstX0, int32 dstY0, int32 dstX1, int32 dstY1)
+    int32 dstX0, int32 dstY0, int32 dstX1, int32 dstY1,
+    bool alphaOnly)
 {
 	m_validGlState &= ~(GLSTATE_BLEND | GLSTATE_COLORMASK | GLSTATE_SCISSOR | GLSTATE_PROGRAM);
-	m_validGlState &= ~(GLSTATE_VIEWPORT | GLSTATE_DEPTHTEST | GLSTATE_DEPTHMASK);
+	m_validGlState &= ~(GLSTATE_VIEWPORT | GLSTATE_DEPTHTEST | GLSTATE_DEPTHMASK | GLSTATE_VAO | GLSTATE_TEXTURE);
+
+	glBindSampler(0, 0);
+	InvalidateBoundTextures();
 
 	assert(srcX1 >= srcX0);
 	assert(srcY1 >= srcY0);
@@ -1905,7 +2072,7 @@ void CGSH_OpenGL::CopyToFb(
 	glDisable(GL_BLEND);
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_SCISSOR_TEST);
-	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glColorMask(alphaOnly ? GL_FALSE : GL_TRUE, alphaOnly ? GL_FALSE : GL_TRUE, alphaOnly ? GL_FALSE : GL_TRUE, GL_TRUE);
 	glDepthMask(GL_FALSE);
 
 	glUseProgram(*m_copyToFbProgram);
@@ -2122,7 +2289,15 @@ void CGSH_OpenGL::ProcessHostToLocalTransfer()
 		bool isUpperByteTransfer = (bltBuf.nDstPsm == PSMT8H) || (bltBuf.nDstPsm == PSMT4HL) || (bltBuf.nDstPsm == PSMT4HH);
 		for(const auto& framebuffer : m_framebuffers)
 		{
-			if((framebuffer->m_psm == PSMCT24) && isUpperByteTransfer) continue;
+			if(isUpperByteTransfer)
+			{
+				if(framebuffer->m_psm == PSMCT24) continue;
+				if(framebuffer->m_psm == PSMCT32)
+				{
+					framebuffer->m_cachedAreaAlpha.Invalidate(transferAddress, transferSize);
+					continue;
+				}
+			}
 			framebuffer->m_cachedArea.Invalidate(transferAddress, transferSize);
 		}
 	}
@@ -2206,8 +2381,8 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
 
 		//Copy buffers
 		glBlitFramebuffer(
-		    0, 0, srcFramebuffer->m_width * m_fbScale, srcFramebuffer->m_height * m_fbScale,
-		    0, 0, srcFramebuffer->m_width * m_fbScale, srcFramebuffer->m_height * m_fbScale,
+		    0, 0, srcFramebuffer->m_scaledWidth, srcFramebuffer->m_scaledHeight,
+		    0, 0, srcFramebuffer->m_scaledWidth, srcFramebuffer->m_scaledHeight,
 		    GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		CHECKGLERROR();
 
@@ -2220,10 +2395,12 @@ void CGSH_OpenGL::ProcessLocalToLocalTransfer()
 
 		auto trxPos = make_convertible<TRXPOS>(m_nReg[GS_REG_TRXPOS]);
 		auto trxReg = make_convertible<TRXREG>(m_nReg[GS_REG_TRXREG]);
-		auto imgbuffer = Framework::CBitmap(trxReg.nRRW * m_fbScale, trxReg.nRRH * m_fbScale, 32);
+		const uint32 readW = std::max<uint32>(1, ScaleFbCoord(trxReg.nRRW));
+		const uint32 readH = std::max<uint32>(1, ScaleFbCoord(trxReg.nRRH));
+		auto imgbuffer = Framework::CBitmap(readW, readH, 32);
 
 		glBindFramebuffer(GL_FRAMEBUFFER, (*srcFramebufferIterator)->m_framebuffer);
-		glReadPixels(trxPos.nSSAX * m_fbScale, trxPos.nSSAY * m_fbScale, trxReg.nRRW * m_fbScale, trxReg.nRRH * m_fbScale, GL_RGBA, GL_UNSIGNED_BYTE, imgbuffer.GetPixels());
+		glReadPixels(ScaleFbCoord(trxPos.nSSAX), ScaleFbCoord(trxPos.nSSAY), readW, readH, GL_RGBA, GL_UNSIGNED_BYTE, imgbuffer.GetPixels());
 		CHECKGLERROR();
 
 		// Sample down to requested size
@@ -2310,8 +2487,8 @@ Framework::CBitmap CGSH_OpenGL::GetFramebufferImpl(uint64 frameReg)
 	else
 	{
 		glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_framebuffer);
-		auto imgbuffer = Framework::CBitmap(framebuffer->m_width * m_fbScale, framebuffer->m_height * m_fbScale, 32);
-		glReadPixels(0, 0, framebuffer->m_width * m_fbScale, framebuffer->m_height * m_fbScale, GL_BGRA, GL_UNSIGNED_BYTE, imgbuffer.GetPixels());
+		auto imgbuffer = Framework::CBitmap(framebuffer->m_scaledWidth, framebuffer->m_scaledHeight, 32);
+		glReadPixels(0, 0, framebuffer->m_scaledWidth, framebuffer->m_scaledHeight, GL_BGRA, GL_UNSIGNED_BYTE, imgbuffer.GetPixels());
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		return imgbuffer;
 	}
@@ -2389,6 +2566,7 @@ Framework::CBitmap CGSH_OpenGL::GetTextureImpl(uint64 tex0Reg, uint32 maxMip, ui
 	auto imgbuffer = Framework::CBitmap(width, height, bitsPerPixel);
 	glGetTexImage(GL_TEXTURE_2D, 0, texFormat.format, texFormat.type, imgbuffer.GetPixels());
 	glBindTexture(GL_TEXTURE_2D, 0);
+	InvalidateBoundTextures();
 	return imgbuffer;
 #else
 	throw std::runtime_error("Feature is not implemented in current backend.");
@@ -2397,7 +2575,7 @@ Framework::CBitmap CGSH_OpenGL::GetTextureImpl(uint64 tex0Reg, uint32 maxMip, ui
 
 int CGSH_OpenGL::GetFramebufferScale()
 {
-	return m_fbScale;
+	return static_cast<int>(m_fbScaleNum / m_fbScaleDen);
 }
 
 const CGSHandler::VERTEX* CGSH_OpenGL::GetInputVertices() const
@@ -2442,18 +2620,22 @@ void CGSH_OpenGL::SetAlphaTestingEnabled(bool alphaTestingEnabled)
 // Framebuffer
 /////////////////////////////////////////////////////////////
 
-CGSH_OpenGL::CFramebuffer::CFramebuffer(uint32 basePtr, uint32 width, uint32 height, uint32 psm, uint32 scale, bool multisampled)
+CGSH_OpenGL::CFramebuffer::CFramebuffer(uint32 basePtr, uint32 width, uint32 height, uint32 psm, uint32 scaleNum, uint32 scaleDen, bool multisampled)
     : m_basePtr(basePtr)
     , m_width(width)
     , m_height(height)
+    , m_scaledWidth((width * scaleNum) / scaleDen)
+    , m_scaledHeight((height * scaleNum) / scaleDen)
     , m_psm(psm)
 {
 	m_cachedArea.SetArea(psm, basePtr, width, height);
+	m_cachedAreaAlpha.SetArea(psm, basePtr, width, height);
 
 	//Build color attachment
 	m_texture = Framework::OpenGl::CTexture::Create();
+	glActiveTexture(GL_TEXTURE0);
 	glBindTexture(GL_TEXTURE_2D, m_texture);
-	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, m_width * scale, m_height * scale);
+	glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, m_scaledWidth, m_scaledHeight);
 	CHECKGLERROR();
 
 	if(multisampled)
@@ -2461,7 +2643,7 @@ CGSH_OpenGL::CFramebuffer::CFramebuffer(uint32 basePtr, uint32 width, uint32 hei
 		//We also need an attachment for multisampled color
 		m_colorBufferMs = Framework::OpenGl::CRenderbuffer::Create();
 		glBindRenderbuffer(GL_RENDERBUFFER, m_colorBufferMs);
-		glRenderbufferStorageMultisample(GL_RENDERBUFFER, NUM_SAMPLES, GL_RGBA8, m_width * scale, m_height * scale);
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, NUM_SAMPLES, GL_RGBA8, m_scaledWidth, m_scaledHeight);
 		CHECKGLERROR();
 	}
 
@@ -2512,7 +2694,7 @@ void CGSH_OpenGL::PopulateFramebuffer(const FramebufferPtr& framebuffer)
 	CopyToFb(
 	    0, 0, framebuffer->m_width, framebuffer->m_height,
 	    framebuffer->m_width, framebuffer->m_height,
-	    0, 0, framebuffer->m_width * m_fbScale, framebuffer->m_height * m_fbScale);
+	    0, 0, framebuffer->m_scaledWidth, framebuffer->m_scaledHeight);
 	framebuffer->m_resolveNeeded = true;
 
 	CHECKGLERROR();
@@ -2547,62 +2729,74 @@ void CGSH_OpenGL::CommitFramebufferDirtyPages(const FramebufferPtr& framebuffer,
 		bool m_copyToFbEnabled = false;
 	};
 
-	auto& cachedArea = framebuffer->m_cachedArea;
-
 	auto texturePageSize = CGsPixelFormats::GetPsmPageSize(framebuffer->m_psm);
 
 	CCopyToFbEnabler copyToFbEnabler;
-	while(cachedArea.HasDirtyPages())
+	auto commitArea =
+	    [&](CGsCachedArea& cachedArea, bool alphaOnly) {
+		    while(cachedArea.HasDirtyPages())
+		    {
+			    auto dirtyRect = cachedArea.GetDirtyPageRect();
+			    assert((dirtyRect.width != 0) && (dirtyRect.height != 0));
+			    cachedArea.ClearDirtyPages(dirtyRect);
+
+			    uint32 texX = dirtyRect.x * texturePageSize.first;
+			    uint32 texY = dirtyRect.y * texturePageSize.second;
+			    uint32 texWidth = dirtyRect.width * texturePageSize.first;
+			    uint32 texHeight = dirtyRect.height * texturePageSize.second;
+
+			    if(texY >= maxY)
+			    {
+				    //Don't bother
+				    continue;
+			    }
+
+			    assert(texX < framebuffer->m_width);
+			    assert(texY < framebuffer->m_height);
+			    //assert(texY >= minY);
+			    //assert(texY < maxY);
+			    if((texX + texWidth) > framebuffer->m_width)
+			    {
+				    texWidth = framebuffer->m_width - texX;
+			    }
+			    if((texY + texHeight) > framebuffer->m_height)
+			    {
+				    texHeight = framebuffer->m_height - texY;
+			    }
+
+			    m_validGlState &= ~(GLSTATE_SCISSOR | GLSTATE_FRAMEBUFFER | GLSTATE_TEXTURE);
+			    copyToFbEnabler.EnableCopyToFb(framebuffer, m_copyToFbTexture);
+
+			    ((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64,
+			                                                      texX, texY, texWidth, texHeight);
+
+			    CopyToFb(
+			        texX, texY, (texX + texWidth), (texY + texHeight),
+			        framebuffer->m_width, framebuffer->m_height,
+			        ScaleFbCoord(texX), ScaleFbCoord(texY), ScaleFbCoordCeil(texX + texWidth), ScaleFbCoordCeil(texY + texHeight),
+			        alphaOnly);
+			    framebuffer->m_resolveNeeded = true;
+
+			    CHECKGLERROR();
+		    }
+
+		    //Mark all pages as clean, but might be wrong due to range not
+		    //covering an area that might be used later on
+		    cachedArea.ClearDirtyPages();
+	    };
+
+	commitArea(framebuffer->m_cachedArea, false);
+	if(framebuffer->m_psm == PSMCT32)
 	{
-		auto dirtyRect = cachedArea.GetDirtyPageRect();
-		assert((dirtyRect.width != 0) && (dirtyRect.height != 0));
-		cachedArea.ClearDirtyPages(dirtyRect);
-
-		uint32 texX = dirtyRect.x * texturePageSize.first;
-		uint32 texY = dirtyRect.y * texturePageSize.second;
-		uint32 texWidth = dirtyRect.width * texturePageSize.first;
-		uint32 texHeight = dirtyRect.height * texturePageSize.second;
-
-		if(texY >= maxY)
-		{
-			//Don't bother
-			continue;
-		}
-
-		assert(texX < framebuffer->m_width);
-		assert(texY < framebuffer->m_height);
-		//assert(texY >= minY);
-		//assert(texY < maxY);
-		if((texX + texWidth) > framebuffer->m_width)
-		{
-			texWidth = framebuffer->m_width - texX;
-		}
-		if((texY + texHeight) > framebuffer->m_height)
-		{
-			texHeight = framebuffer->m_height - texY;
-		}
-
-		m_validGlState &= ~(GLSTATE_SCISSOR | GLSTATE_FRAMEBUFFER | GLSTATE_TEXTURE);
-		copyToFbEnabler.EnableCopyToFb(framebuffer, m_copyToFbTexture);
-
-		((this)->*(m_textureUpdater[framebuffer->m_psm]))(framebuffer->m_basePtr, framebuffer->m_width / 64,
-		                                                  texX, texY, texWidth, texHeight);
-
-		CopyToFb(
-		    texX, texY, (texX + texWidth), (texY + texHeight),
-		    framebuffer->m_width, framebuffer->m_height,
-		    texX * m_fbScale, texY * m_fbScale, (texX + texWidth) * m_fbScale, (texY + texHeight) * m_fbScale);
-		framebuffer->m_resolveNeeded = true;
-
-		CHECKGLERROR();
+		commitArea(framebuffer->m_cachedAreaAlpha, true);
 	}
-
-	//Mark all pages as clean, but might be wrong due to range not
-	//covering an area that might be used later on
-	cachedArea.ClearDirtyPages();
+	else
+	{
+		framebuffer->m_cachedAreaAlpha.ClearDirtyPages();
+	}
 }
 
-void CGSH_OpenGL::ResolveFramebufferMultisample(const FramebufferPtr& framebuffer, uint32 scale)
+void CGSH_OpenGL::ResolveFramebufferMultisample(const FramebufferPtr& framebuffer)
 {
 	if(!framebuffer->m_resolveNeeded) return;
 
@@ -2612,8 +2806,8 @@ void CGSH_OpenGL::ResolveFramebufferMultisample(const FramebufferPtr& framebuffe
 	glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->m_resolveFramebuffer);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer->m_framebuffer);
 	glBlitFramebuffer(
-	    0, 0, framebuffer->m_width * scale, framebuffer->m_height * scale,
-	    0, 0, framebuffer->m_width * scale, framebuffer->m_height * scale,
+	    0, 0, framebuffer->m_scaledWidth, framebuffer->m_scaledHeight,
+	    0, 0, framebuffer->m_scaledWidth, framebuffer->m_scaledHeight,
 	    GL_COLOR_BUFFER_BIT, GL_NEAREST);
 	CHECKGLERROR();
 
@@ -2624,22 +2818,24 @@ void CGSH_OpenGL::ResolveFramebufferMultisample(const FramebufferPtr& framebuffe
 // Depthbuffer
 /////////////////////////////////////////////////////////////
 
-CGSH_OpenGL::CDepthbuffer::CDepthbuffer(uint32 basePtr, uint32 width, uint32 height, uint32 psm, uint32 scale, bool multisampled)
+CGSH_OpenGL::CDepthbuffer::CDepthbuffer(uint32 basePtr, uint32 width, uint32 height, uint32 psm, uint32 scaleNum, uint32 scaleDen, bool multisampled)
     : m_basePtr(basePtr)
     , m_width(width)
     , m_height(height)
     , m_psm(psm)
 {
+	const uint32 scaledWidth = (width * scaleNum) / scaleDen;
+	const uint32 scaledHeight = (height * scaleNum) / scaleDen;
 	//Build depth attachment
 	m_depthBuffer = Framework::OpenGl::CRenderbuffer::Create();
 	glBindRenderbuffer(GL_RENDERBUFFER, m_depthBuffer);
 	if(multisampled)
 	{
-		glRenderbufferStorageMultisample(GL_RENDERBUFFER, NUM_SAMPLES, GL_DEPTH_COMPONENT32F, m_width * scale, m_height * scale);
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, NUM_SAMPLES, GL_DEPTH_COMPONENT32F, scaledWidth, scaledHeight);
 	}
 	else
 	{
-		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, m_width * scale, m_height * scale);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, scaledWidth, scaledHeight);
 	}
 	CHECKGLERROR();
 }

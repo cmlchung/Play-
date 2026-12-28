@@ -7,6 +7,11 @@
         app:iconSpaceReserved="false" />
 
     <Preference
+        android:fragment="com.virtualapplications.play.settings.ControllerMappingFragment"
+        android:title="@string/preferences_screen_controller"
+        app:iconSpaceReserved="false" />
+
+    <Preference
         android:fragment="com.virtualapplications.play.settings.UISettingsFragment"
         android:title="@string/preferences_screen_ui"
         app:iconSpaceReserved="false" />

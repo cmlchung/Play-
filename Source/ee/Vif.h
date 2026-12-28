@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <climits>
 #include <cstring>
 #include "Types.h"
@@ -22,9 +23,11 @@
 #endif
 
 class CINTC;
+struct CPlayExtensionAccess;
 
 class CVif
 {
+	friend struct CPlayExtensionAccess;
 public:
 	enum
 	{
@@ -80,8 +83,20 @@ public:
 	virtual uint32 GetITOP() const;
 
 	virtual uint32 ReceiveDMA(uint32, uint32, uint32, bool);
+	void ReceiveBufferedDMA(uint8*, uint32, bool);
 
 	bool IsWaitingForProgramEnd() const;
+	bool HasPendingInterrupt() const { return m_hasPendingInterrupt.load(std::memory_order_relaxed); }
+	bool CanFastReadStat() const
+	{
+		return !m_hasPendingInterrupt.load(std::memory_order_acquire) &&
+		       !m_fdrActive.load(std::memory_order_acquire) &&
+		       !m_visActive.load(std::memory_order_acquire);
+	}
+	uint32 GetStatFast() const
+	{
+		return m_markSet.load(std::memory_order_acquire) ? (1u << 6) : 0u;
+	}
 
 protected:
 	enum
@@ -134,6 +149,7 @@ protected:
 
 	class CFifoStream
 	{
+		friend struct CPlayExtensionAccess;
 	public:
 		CFifoStream(uint8*, uint8*);
 		virtual ~CFifoStream() = default;
@@ -207,6 +223,7 @@ protected:
 		inline void Align32();
 		void SetDmaParams(uint32, uint32, bool);
 		void SetFifoParams(uint8*, uint32);
+		void SetBufferParams(uint8*, uint32, bool);
 
 		uint8* GetDirectPointer() const;
 		void Advance(uint32);
@@ -727,6 +744,10 @@ protected:
 	uint32 m_pendingMicroProgram;
 	uint32 m_incomingFifoDelay;
 	int32 m_interruptDelayTicks;
+	std::atomic<bool> m_hasPendingInterrupt{false};
+	std::atomic<bool> m_fdrActive{false};
+	std::atomic<bool> m_visActive{false};
+	std::atomic<bool> m_markSet{false};
 
 	CProfiler::ZoneHandle m_vifProfilerZone = 0;
 };

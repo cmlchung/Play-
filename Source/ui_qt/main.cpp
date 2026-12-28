@@ -46,6 +46,11 @@ int main(int argc, char* argv[])
 	QCommandLineOption arcade_id_option("arcade", "Boot arcade game with specified id", "arcade_id");
 	parser.addOption(arcade_id_option);
 
+#ifdef HAS_EMBEDDED_LOBBY
+	QCommandLineOption lobby_option("lobby", "Open the built-in GSD Lobby on startup.");
+	parser.addOption(lobby_option);
+#endif
+
 	QCommandLineOption load_state_option("state", "Load state at index", "state_index");
 	parser.addOption(load_state_option);
 
@@ -81,6 +86,12 @@ int main(int argc, char* argv[])
 		QString arcade_id = parser.value(arcade_id_option);
 		w.BootArcadeMachine(arcade_id.toStdString() + ".arcadedef");
 	}
+#ifdef HAS_EMBEDDED_LOBBY
+	else if(parser.isSet(lobby_option))
+	{
+		w.ShowLobby();
+	}
+#endif
 
 	if(parser.isSet(fullscreen_option))
 	{

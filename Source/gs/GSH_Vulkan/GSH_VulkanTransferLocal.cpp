@@ -57,6 +57,7 @@ void CTransferLocal::DoTransfer()
 
 	uint32 workUnitsX = (Params.rrw + m_localSize - 1) / m_localSize;
 	uint32 workUnitsY = (Params.rrh + m_localSize - 1) / m_localSize;
+	uint32 planeCount = m_context->GetPlaneCount();
 
 	//Add a barrier to ensure reads are complete before writing to GS memory
 	{
@@ -64,14 +65,16 @@ void CTransferLocal::DoTransfer()
 		memoryBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		memoryBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-		m_context->device.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		m_context->device.vkCmdPipelineBarrier(commandBuffer,
+		                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		                                       0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
 	}
 
 	m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, xferPipeline->pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
 	m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, xferPipeline->pipeline);
 	m_context->device.vkCmdPushConstants(commandBuffer, xferPipeline->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(XFERPARAMS), &Params);
-	m_context->device.vkCmdDispatch(commandBuffer, workUnitsX, workUnitsY, 1);
+	m_context->device.vkCmdDispatch(commandBuffer, workUnitsX, workUnitsY, planeCount);
 }
 
 VkDescriptorSet CTransferLocal::PrepareDescriptorSet(VkDescriptorSetLayout descriptorSetLayout, const DESCRIPTORSET_CAPS& caps)
@@ -241,8 +244,10 @@ Framework::Vulkan::CShaderModule CTransferLocal::CreateShader(const PIPELINE_CAP
 		}
 		EndIf(b);
 
+		const uint32 planeCount = m_context->GetPlaneCount();
 		auto srcPos = inputInvocationId->xy() + srcOffset;
 		auto dstPos = inputInvocationId->xy() + dstOffset;
+		auto plane = inputInvocationId->z();
 
 		auto pixel = CUintLvalue(b.CreateTemporaryUint());
 
@@ -251,29 +256,33 @@ Framework::Vulkan::CShaderModule CTransferLocal::CreateShader(const PIPELINE_CAP
 		case CGSHandler::PSMCT32:
 		case CGSHandler::PSMCT24:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(
-			    b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos),
+			    plane, planeCount);
 			pixel = CMemoryUtils::Memory_Read32(b, srcBuffer, address);
 		}
 		break;
 		case CGSHandler::PSMCT16:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(
-			    b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos),
+			    plane, planeCount);
 			pixel = CMemoryUtils::Memory_Read16(b, srcBuffer, address);
 		}
 		break;
 		case CGSHandler::PSMT8:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMT8>(
-			    b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMT8>(b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos),
+			    plane, planeCount);
 			pixel = CMemoryUtils::Memory_Read8(b, srcBuffer, address);
 		}
 		break;
 		case CGSHandler::PSMT4:
 		{
-			auto texAddress = CMemoryUtils::GetPixelAddress_PSMT4(
-			    b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos);
+			auto texAddress = CMemoryUtils::ScaleNibAddress(
+			    b, CMemoryUtils::GetPixelAddress_PSMT4(b, srcSwizzleTable, srcBufAddress, srcBufWidth, srcPos),
+			    plane, planeCount);
 			pixel = CMemoryUtils::Memory_Read4(b, srcBuffer, texAddress);
 		}
 		break;
@@ -286,23 +295,26 @@ Framework::Vulkan::CShaderModule CTransferLocal::CreateShader(const PIPELINE_CAP
 		{
 		case CGSHandler::PSMCT32:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 			CMemoryUtils::Memory_Write32(b, memoryBuffer, address, pixel);
 		}
 		break;
 		case CGSHandler::PSMCT24:
 		{
 			auto dstPixel = pixel & NewUint(b, 0xFFFFFF);
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 			CMemoryUtils::Memory_Write24(b, memoryBuffer, address, dstPixel);
 		}
 		break;
 		case CGSHandler::PSMCT16:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 #if TRANSFER_USE_8_16_BIT
 			CMemoryUtils::Memory_Write16(b, memoryBuffer16, address, pixel);
 #else
@@ -312,8 +324,9 @@ Framework::Vulkan::CShaderModule CTransferLocal::CreateShader(const PIPELINE_CAP
 		break;
 		case CGSHandler::PSMT8:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMT8>(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMT8>(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 #if TRANSFER_USE_8_16_BIT
 			CMemoryUtils::Memory_Write8(b, memoryBuffer8, address, pixel);
 #else
@@ -323,15 +336,17 @@ Framework::Vulkan::CShaderModule CTransferLocal::CreateShader(const PIPELINE_CAP
 		break;
 		case CGSHandler::PSMT4:
 		{
-			auto address = CMemoryUtils::GetPixelAddress_PSMT4(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleNibAddress(
+			    b, CMemoryUtils::GetPixelAddress_PSMT4(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 			CMemoryUtils::Memory_Write4(b, memoryBuffer, address, pixel);
 		}
 		break;
 		case CGSHandler::PSMT4HL:
 		{
-			auto address = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(
-			    b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos);
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(b, dstSwizzleTable, dstBufAddress, dstBufWidth, dstPos),
+			    plane, planeCount);
 			auto nibAddress = (address + NewInt(b, 3)) * NewInt(b, 2);
 			CMemoryUtils::Memory_Write4(b, memoryBuffer, nibAddress, pixel);
 		}

@@ -10,6 +10,7 @@
 #include "Log.h"
 #include "Iop_McServ.h"
 #include "Iop_PathUtils.h"
+#include "ioman/DirectoryDevice.h"
 #include "Iop_Sysmem.h"
 #include "Iop_SifCmd.h"
 #include "Iop_SifManPs2.h"
@@ -452,6 +453,12 @@ void CMcServ::Open(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, u
 		return;
 	}
 
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
+
 	if(cmd->flags == 0x40)
 	{
 		//Directory only?
@@ -531,6 +538,12 @@ void CMcServ::Close(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, 
 
 	CLog::GetInstance().Print(LOG_NAME, "Close(handle = %i);\r\n", cmd->handle);
 
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
+
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)
 	{
@@ -550,6 +563,12 @@ void CMcServ::Seek(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, u
 
 	CLog::GetInstance().Print(LOG_NAME, "Seek(handle = %i, offset = 0x%08X, origin = 0x%08X);\r\n",
 	                          cmd->handle, cmd->offset, cmd->origin);
+
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
 
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)
@@ -595,6 +614,12 @@ void CMcServ::Read(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, u
 		reinterpret_cast<uint32*>(&ram[cmd->paramAddress])[1] = 0;
 	}
 
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
+
 	auto file = GetFileFromHandle(cmd->handle);
 	if(!file)
 	{
@@ -626,6 +651,12 @@ void CMcServ::Write(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, 
 	CLog::GetInstance().Print(LOG_NAME, "Write(handle = %i, nSize = 0x%08X, bufferAddress = 0x%08X, origin = 0x%08X);\r\n",
 	                          cmd->handle, cmd->size, cmd->bufferAddress, cmd->origin);
 
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
+
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)
 	{
@@ -656,6 +687,12 @@ void CMcServ::Flush(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize, 
 	FILECMD* cmd = reinterpret_cast<FILECMD*>(args);
 
 	CLog::GetInstance().Print(LOG_NAME, "Flush(handle = %d);\r\n", cmd->handle);
+
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
 
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)
@@ -829,9 +866,20 @@ void CMcServ::SetFileInfo(uint32* args, uint32 argsSize, uint32* ret, uint32 ret
 
 	if(flags & MC_FILE_ATTR_FILE)
 	{
+		if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+		{
+			ret[0] = RET_PERMISSION_DENIED;
+			return;
+		}
 		auto filePath1 = GetHostFilePath(cmd->port, cmd->slot, cmd->name);
 		auto filePath2 = GetHostFilePath(cmd->port, cmd->slot, cmd->name);
 		filePath2.replace_filename(reinterpret_cast<const char*>(entry->name));
+		auto mcPath = CAppConfig::GetInstance().GetPreferencePath(m_mcPathPreference[cmd->port]);
+		if(!Iop::PathUtils::IsInsideBasePath(mcPath, filePath2))
+		{
+			ret[0] = RET_PERMISSION_DENIED;
+			return;
+		}
 
 		if(filePath1 != filePath2)
 		{
@@ -872,6 +920,12 @@ void CMcServ::Delete(uint32* args, uint32 argsSize, uint32* ret, uint32 retSize,
 
 	if(HandleInvalidPortOrSlot(cmd->port, cmd->slot, ret))
 	{
+		return;
+	}
+
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
 		return;
 	}
 
@@ -969,6 +1023,12 @@ bool CMcServ::ReadFast(uint32* args, uint32 argsSize, uint32* ret, uint32 retSiz
 	CLog::GetInstance().Print(LOG_NAME, "ReadFast(handle = %d, size = 0x%08X, bufferAddress = 0x%08X, paramAddress = 0x%08X);\r\n",
 	                          cmd->handle, cmd->size, cmd->bufferAddress, cmd->paramAddress);
 
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return true;
+	}
+
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)
 	{
@@ -995,6 +1055,12 @@ void CMcServ::WriteFast(uint32* args, uint32 argsSize, uint32* ret, uint32 retSi
 
 	CLog::GetInstance().Print(LOG_NAME, "WriteFast(handle = %d, size = 0x%08X, bufferAddress = 0x%08X, paramAddress = 0x%08X);\r\n",
 	                          cmd->handle, cmd->size, cmd->bufferAddress, cmd->paramAddress);
+
+	if(Iop::Ioman::CDirectoryDevice::IsGlobalReadOnly())
+	{
+		ret[0] = RET_PERMISSION_DENIED;
+		return;
+	}
 
 	auto file = GetFileFromHandle(cmd->handle);
 	if(file == nullptr)

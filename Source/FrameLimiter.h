@@ -15,23 +15,22 @@ public:
 
 	void BeginFrame();
 	void EndFrame();
+	void DelayPhase(int extraMs);
 
 	void SetFrameRate(uint32);
+	void SetSpeedPercent(uint32);
 
 private:
-	typedef std::chrono::high_resolution_clock::time_point TimePoint;
+	void UpdateFrameDuration();
 
-	enum
-	{
-		MAX_FRAMETIMES = 4,
-	};
+	typedef std::chrono::steady_clock::time_point TimePoint;
 
-	std::chrono::microseconds m_frameTimes[MAX_FRAMETIMES];
-	uint32 m_frameTimeIndex = 0;
-
-	std::chrono::microseconds m_minFrameDuration = std::chrono::microseconds(0);
+	uint32 m_baseFps = 0;
+	uint32 m_speedPercent = 100;
+	std::chrono::nanoseconds m_minFrameDuration = std::chrono::nanoseconds(0);
 	bool m_frameStarted = false;
-	TimePoint m_lastFrameTime;
+	bool m_hasDeadline = false;
+	TimePoint m_nextFrameTime;
 
 #ifdef _WIN32
 	HANDLE m_timer = 0;

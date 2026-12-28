@@ -58,6 +58,8 @@ protected:
 	static InstructionFuncConstant m_pOpVx3[0x20];
 
 private:
+	uint32 GetVuCompileHints() const;
+
 	//General
 	void LQC2();
 	void SQC2();

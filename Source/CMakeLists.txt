@@ -144,6 +144,8 @@ endif()
 set(COMMON_SRC_FILES
 	BasicBlock.cpp
 	BasicBlock.h
+	JitBlockCache.cpp
+	JitBlockCache.h
 	BiosDebugInfoProvider.h
 	BlockLookupOneWay.h
 	BlockLookupTwoWay.h
@@ -192,6 +194,8 @@ set(COMMON_SRC_FILES
 	ee/EEAssembler.h
 	ee/EeExecutor.cpp
 	ee/EeExecutor.h
+	ee/EePrecompiler.cpp
+	ee/EePrecompiler.h
 	ee/FpAddTruncate.cpp
 	ee/FpAddTruncate.h
 	ee/FpMulTruncate.cpp
@@ -254,6 +258,7 @@ set(COMMON_SRC_FILES
 	FrameDump.h
 	FrameLimiter.cpp
 	FrameLimiter.h
+	PlayExtension.h
 	ScreenPositionListener.h
 	InputConfig.cpp
 	InputConfig.h
@@ -564,6 +569,30 @@ if(TARGET_PLATFORM_JS)
 	set(PLATFORM_SPECIFIC_SRC_FILES ${PLATFORM_SPECIFIC_SRC_FILES} Js_DiscImageDeviceStream.cpp Js_DiscImageDeviceStream.h)
 endif()
 
+option(PLAY_DISABLE_EXT "Disable optional extension module and build standalone stub" OFF)
+set(PLAY_EXT_DIR "" CACHE PATH "Path to optional extension source directory")
+set(PLAY_EXT_LIB "" CACHE FILEPATH "Path to prebuilt optional extension static library")
+
+set(_PLAY_EXT_RESOLVED_DIR "${PLAY_EXT_DIR}")
+if(NOT PLAY_DISABLE_EXT AND NOT _PLAY_EXT_RESOLVED_DIR AND NOT PLAY_EXT_LIB)
+	if(DEFINED ENV{PLAY_EXT_DIR} AND EXISTS "$ENV{PLAY_EXT_DIR}/CMakeLists.txt")
+		set(_PLAY_EXT_RESOLVED_DIR "$ENV{PLAY_EXT_DIR}")
+	elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../play-ext/CMakeLists.txt")
+		set(_PLAY_EXT_RESOLVED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../play-ext")
+	elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../deps/play-ext/CMakeLists.txt")
+		set(_PLAY_EXT_RESOLVED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../deps/play-ext")
+	endif()
+endif()
+
+set(_PLAY_EXT_MODE "stub")
+if(NOT PLAY_DISABLE_EXT AND _PLAY_EXT_RESOLVED_DIR AND EXISTS "${_PLAY_EXT_RESOLVED_DIR}/CMakeLists.txt")
+	set(_PLAY_EXT_MODE "source")
+elseif(NOT PLAY_DISABLE_EXT AND PLAY_EXT_LIB AND EXISTS "${PLAY_EXT_LIB}")
+	set(_PLAY_EXT_MODE "prebuilt")
+else()
+	list(APPEND COMMON_SRC_FILES PlayExtensionStub.cpp)
+endif()
+
 add_library(PlayCore STATIC ${COMMON_SRC_FILES} ${PLATFORM_SPECIFIC_SRC_FILES})
 target_link_libraries(PlayCore ${PROJECT_LIBS})
 target_include_directories(PlayCore
@@ -574,6 +603,30 @@ target_include_directories(PlayCore
 		${CMAKE_CURRENT_SOURCE_DIR}/../deps/CodeGen/include
 )
 target_compile_definitions(PlayCore PUBLIC ${DEFINITIONS_LIST})
+
+if(_PLAY_EXT_MODE STREQUAL "source")
+	message(STATUS "Play Extension: building from ${_PLAY_EXT_RESOLVED_DIR}")
+	set(PLAY_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+	if(NOT TARGET play_ext)
+		add_subdirectory("${_PLAY_EXT_RESOLVED_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/play_ext")
+	endif()
+	target_link_libraries(PlayCore play_ext)
+elseif(_PLAY_EXT_MODE STREQUAL "prebuilt")
+	message(STATUS "Play Extension: linking prebuilt static library ${PLAY_EXT_LIB}")
+	if(NOT TARGET play_ext)
+		add_library(play_ext STATIC IMPORTED GLOBAL)
+		set_target_properties(play_ext PROPERTIES
+			IMPORTED_LOCATION "${PLAY_EXT_LIB}"
+			INTERFACE_LINK_LIBRARIES PlayCore
+		)
+	endif()
+	target_link_libraries(PlayCore play_ext)
+	if(WIN32)
+		target_link_libraries(PlayCore ws2_32)
+	endif()
+else()
+	message(STATUS "Play Extension: using standalone stub (PlayExtensionStub.cpp)")
+endif()
 
 if(TARGET_PLATFORM_WIN32)
 	add_precompiled_header(PlayCore Pch.h FORCEINCLUDE SOURCE_CXX Pch.cpp)

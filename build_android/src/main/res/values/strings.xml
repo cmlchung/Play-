@@ -9,6 +9,7 @@
 	<string name="about_play_date">Date:</string>
 	<string name="about_play_founder">Created by</string>
 
+	<string name="main_menu_lobby">Lobby</string>
 	<string name="main_menu_settings">Settings</string>
 	<string name="main_menu_addfolder">Add Folder</string>
 	<string name="main_menu_about">About</string>
@@ -37,6 +38,7 @@
 
 	<string name="file_list_recent">Recent</string>
 	<string name="file_list_homebrew">Homebrew</string>
+	<string name="file_list_arcade">Arcade</string>
 	<string name="file_list_default">Unsorted</string>
 
 	<string name="game_unavailable">Game is unavailable.\nWould you like to remove it from the list?</string>
@@ -48,6 +50,21 @@
 	<string name="title_activity_settings">Settings</string>
 
 	<string name="preferences_screen_emu">Emulator Settings</string>
+	<string name="preferences_screen_controller">Controller Mapping</string>
+
+	<string name="pref_controller_general">Gamepad Options</string>
+	<string name="pref_controller_left_stick_dpad_title">Left Stick as D-Pad</string>
+	<string name="pref_controller_left_stick_dpad_summary">Map the controller left analog stick to 8-way D-Pad movement</string>
+	<string name="pref_controller_autohide_pad_title">Auto-Hide Virtual Pad</string>
+	<string name="pref_controller_autohide_pad_summary">Hide on-screen touch controls on gamepad input; tap the screen to show them again</string>
+	<string name="pref_controller_cat_movement">Movement</string>
+	<string name="pref_controller_cat_actions">Actions</string>
+	<string name="pref_controller_cat_combos">Combo Shortcuts</string>
+	<string name="pref_controller_cat_reset">Reset</string>
+	<string name="pref_controller_reset_title">Reset to Defaults</string>
+	<string name="pref_controller_reset_summary">Restore default gamepad button mappings</string>
+	<string name="pref_controller_reset_confirm">Reset all Android gamepad button mappings back to defaults?</string>
+	<string name="pref_controller_reset_done">Controller mappings reset to defaults.</string>
 
 	<string name="pref_emu_general">General Settings</string>
 
@@ -79,7 +96,8 @@
 	<string name="pref_emu_audio_enable_output_title">Enable Audio Output</string>
 	<string name="pref_emu_audio_enable_output_summary">Enables audio output</string>
 
-	<string name="pref_emu_audio_spublockcount_title">Buffer Size</string>
+	<string name="pref_emu_audio_volume_title">Master Volume</string>
+	<string name="pref_emu_audio_latency_title">Audio Latency</string>
 
 	<string name="preferences_screen_ui">UI Settings</string>
 
@@ -132,12 +150,10 @@
 		<item>Original Size</item>
 	</string-array>
 
-	<string-array name="pref_emu_audio_spublockcount_entries">
-		<item>400</item>
-		<item>200</item>
-		<item>100</item>
-		<item>50</item>
-		<item>10</item>
+	<string-array name="pref_emu_audio_latency_entries">
+		<item>Low</item>
+		<item>Balanced (Default)</item>
+		<item>High</item>
 	</string-array>
 
 	<!-- Emulator Drawer -->

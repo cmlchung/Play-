@@ -7,6 +7,7 @@
 #include <atomic>
 #include <array>
 #include <condition_variable>
+#include <mutex>
 #include <thread>
 #include <memory>
 #include <functional>
@@ -28,6 +29,31 @@ public:
 		MAX_PADS = 4,
 	};
 
+	enum COMBO_BUTTON
+	{
+		COMBO_SQUARE_CROSS = 0,
+		COMBO_SQUARE_TRIANGLE,
+		COMBO_SQUARE_CIRCLE,
+		COMBO_CROSS_TRIANGLE,
+		COMBO_CROSS_CIRCLE,
+		COMBO_TRIANGLE_CIRCLE,
+		COMBO_SQUARE_CROSS_TRIANGLE,
+		COMBO_SQUARE_CROSS_CIRCLE,
+		COMBO_SQUARE_TRIANGLE_CIRCLE,
+		COMBO_CROSS_TRIANGLE_CIRCLE,
+		MAX_COMBO_BUTTONS
+	};
+
+	struct COMBO_BUTTON_INFO
+	{
+		const char* configName;
+		const char* displayName;
+		uint32 buttonCount;
+		PS2::CControllerInfo::BUTTON buttons[3];
+	};
+
+	static const COMBO_BUTTON_INFO& GetComboButtonInfo(uint32);
+
 	enum BINDINGTYPE
 	{
 		BINDING_UNBOUND = 0,
@@ -47,11 +73,14 @@ public:
 		virtual BINDINGTYPE GetBindingType() const = 0;
 		virtual const char* GetBindingTypeName() const = 0;
 		virtual uint32 GetValue() const = 0;
+		virtual uint32 PollValue(bool isAxis) const { return GetValue(); }
 		virtual void SetValue(uint32) = 0;
 		virtual std::string GetDescription(CInputBindingManager*) const = 0;
 
 		virtual void Save(Framework::CConfig&, const char*) const = 0;
 		virtual void Load(Framework::CConfig&, const char*) = 0;
+		virtual void RemapProvider(uint32 fromProviderId, uint32 toProviderId) = 0;
+		virtual bool UsesOnlyProvider(uint32 providerId) const = 0;
 	};
 
 	class CMotorBinding
@@ -69,6 +98,7 @@ public:
 
 		void Save(Framework::CConfig&, const char*) const;
 		void Load(Framework::CConfig&, const char*);
+		void RemapProvider(uint32 fromProviderId, uint32 toProviderId);
 
 	private:
 		void ThreadProc();
@@ -87,8 +117,10 @@ public:
 	virtual ~CInputBindingManager() = default;
 
 	bool HasBindings() const;
+	bool UsesOnlyProvider(uint32 padIndex, uint32 providerId) const;
 
 	void RegisterInputProvider(const ProviderPtr&);
+	void RegisterProviderAlias(uint32 legacyProviderId, uint32 targetProviderId);
 	ProviderConnectionMap OverrideInputEventHandler(const InputEventFunction&);
 
 	std::string GetTargetDescription(const BINDINGTARGET&) const;
@@ -101,6 +133,11 @@ public:
 	void SetPovHatBinding(uint32, PS2::CControllerInfo::BUTTON, const BINDINGTARGET&, uint32);
 	void SetSimulatedAxisBinding(uint32, PS2::CControllerInfo::BUTTON, const BINDINGTARGET&, const BINDINGTARGET&);
 	void ResetBinding(uint32, PS2::CControllerInfo::BUTTON);
+
+	const CBinding* GetComboBinding(uint32, uint32) const;
+	void SetComboSimpleBinding(uint32, uint32, const BINDINGTARGET&);
+	void SetComboPovHatBinding(uint32, uint32, const BINDINGTARGET&, uint32);
+	void ResetComboBinding(uint32, uint32);
 
 	std::vector<DEVICEINFO> GetDevices() const;
 	CMotorBinding* GetMotorBinding(uint32) const;
@@ -127,14 +164,20 @@ private:
 		std::string GetDescription(CInputBindingManager*) const override;
 
 		uint32 GetValue() const override;
+		uint32 PollValue(bool) const override;
 		void SetValue(uint32) override;
 
 		void Save(Framework::CConfig&, const char*) const override;
 		void Load(Framework::CConfig&, const char*) override;
+		void RemapProvider(uint32 fromProviderId, uint32 toProviderId) override;
+		bool UsesOnlyProvider(uint32 providerId) const override;
 
 	private:
 		BINDINGTARGET m_binding;
+		mutable std::mutex m_stateMutex;
 		uint32 m_value = 0;
+		mutable bool m_lastPolledPressed = false;
+		mutable bool m_sawOpposite = false;
 	};
 
 	class CPovHatBinding : public CBinding
@@ -150,18 +193,25 @@ private:
 		std::string GetDescription(CInputBindingManager*) const override;
 
 		uint32 GetValue() const override;
+		uint32 PollValue(bool) const override;
 		void SetValue(uint32) override;
 
 		static void RegisterPreferences(Framework::CConfig&, const char*);
 		void Save(Framework::CConfig&, const char*) const override;
 		void Load(Framework::CConfig&, const char*) override;
+		void RemapProvider(uint32 fromProviderId, uint32 toProviderId) override;
+		bool UsesOnlyProvider(uint32 providerId) const override;
 
 	private:
 		static int32 GetShortestDistanceBetweenAngles(int32, int32);
+		bool IsPressedForValue(uint32) const;
 
 		BINDINGTARGET m_binding;
 		uint32 m_refValue = 0;
+		mutable std::mutex m_stateMutex;
 		uint32 m_value = 0;
+		mutable bool m_lastPolledPressed = false;
+		mutable bool m_sawOpposite = false;
 	};
 
 	class CSimulatedAxisBinding : public CBinding
@@ -181,6 +231,8 @@ private:
 
 		void Save(Framework::CConfig&, const char*) const override;
 		void Load(Framework::CConfig&, const char*) override;
+		void RemapProvider(uint32 fromProviderId, uint32 toProviderId) override;
+		bool UsesOnlyProvider(uint32 providerId) const override;
 
 	private:
 		BINDINGTARGET m_key1Binding;
@@ -202,10 +254,12 @@ private:
 	//  that can push updates to input providers, so they need to be destroyed before.
 
 	ProviderMap m_providers;
+	std::map<uint32, uint32> m_providerAliases;
 
 	std::unique_ptr<CInputConfig> m_config;
 	std::array<float, MAX_PADS> m_analogSensitivity;
 	BindingPtr m_bindings[MAX_PADS][PS2::CControllerInfo::MAX_BUTTONS];
+	BindingPtr m_comboBindings[MAX_PADS][MAX_COMBO_BUTTONS];
 	MotorBindingPtr m_motorBindings[MAX_PADS];
 
 	ProviderConnectionMap m_providersConnection;

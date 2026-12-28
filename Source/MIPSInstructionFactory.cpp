@@ -5,6 +5,7 @@
 #include "offsetof_def.h"
 #include "BitManip.h"
 #include "COP_SCU.h"
+#include "ee/MA_EE.h"
 
 extern "C" void TrapHandler(CMIPS* context)
 {
@@ -163,6 +164,40 @@ void CMIPSInstructionFactory::ComputeMemAccessPageRef()
 	m_codeGen->Add();
 	m_codeGen->Srl(pageSizeShift); //Divide by MIPS_PAGE_SIZE
 	m_codeGen->LoadRefFromRefIdx();
+}
+
+bool CMIPSInstructionFactory::UseFastMem() const
+{
+	return (m_pCtx->m_fastMemBase != nullptr) &&
+	       (m_pCtx->m_TLBExceptionChecker == nullptr) &&
+	       ((m_compileHints & CMA_EE::COMPILEHINT_NO_FASTMEM) == 0);
+}
+
+void CMIPSInstructionFactory::ComputeFastMemRefIdx(uint32 accessSize)
+{
+	auto rs = static_cast<uint8>((m_nOpcode >> 21) & 0x001F);
+	auto immediate = static_cast<int16>(m_nOpcode & 0xFFFF);
+
+	m_codeGen->PushRelRef(offsetof(CMIPS, m_fastMemBase));
+	if(rs == 0)
+	{
+		uint32 addr = static_cast<uint32>(static_cast<int32>(immediate)) & ~(accessSize - 1u);
+		m_codeGen->PushCst(addr);
+	}
+	else
+	{
+		m_codeGen->PushRel(offsetof(CMIPS, m_State.nGPR[rs].nV[0]));
+		if(immediate != 0)
+		{
+			m_codeGen->PushCst(static_cast<uint32>(static_cast<int32>(immediate)));
+			m_codeGen->Add();
+		}
+		if(accessSize > 1u)
+		{
+			m_codeGen->PushCst(~(accessSize - 1u));
+			m_codeGen->And();
+		}
+	}
 }
 
 void CMIPSInstructionFactory::Branch(Jitter::CONDITION condition)

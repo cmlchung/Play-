@@ -43,6 +43,7 @@ CGIF::CGIF(CGSHandler*& gs, CDMAC& dmac, uint8* ram, uint8* spr)
 void CGIF::Reset()
 {
 	m_path3Masked = false;
+	m_path3MaskUsed.store(false, std::memory_order_relaxed);
 	m_activePath = 0;
 	m_MODE = 0;
 	m_loops = 0;
@@ -64,6 +65,7 @@ void CGIF::LoadState(Framework::CZipArchiveReader& archive)
 	{
 		CRegisterStateFile registerFile(*archive.BeginReadFile(STATE_REGS_XML));
 		m_path3Masked = registerFile.GetRegister32(STATE_REGS_M3P) != 0;
+		m_path3MaskUsed.store(m_path3Masked, std::memory_order_release);
 		m_activePath = registerFile.GetRegister32(STATE_REGS_ACTIVEPATH);
 		m_MODE = registerFile.GetRegister32(STATE_REGS_MODE);
 		m_loops = static_cast<uint16>(registerFile.GetRegister32(STATE_REGS_LOOPS));
@@ -539,6 +541,21 @@ void CGIF::CountTicks(uint32 cycles)
 	m_path3XferActiveTicks = std::max<int32>(m_path3XferActiveTicks - cycles, 0);
 }
 
+uint32 CGIF::GetStatFast() const
+{
+	uint32 result = 0;
+	if(m_path3XferActiveTicks > 0)
+	{
+		result |= GIF_STAT_OPH;
+		result |= GIF_STAT_APATH3;
+	}
+	if(m_gs)
+	{
+		result |= (m_gs->GetBUSDIR() << 12);
+	}
+	return result;
+}
+
 uint32 CGIF::GetRegister(uint32 address)
 {
 	uint32 result = 0;
@@ -609,6 +626,10 @@ uint32 CGIF::GetActivePath() const
 
 void CGIF::SetPath3Masked(bool masked)
 {
+	if(masked)
+	{
+		m_path3MaskUsed.store(true, std::memory_order_release);
+	}
 	bool unmasking = m_path3Masked && !masked;
 	m_path3Masked = masked;
 	if(unmasking)

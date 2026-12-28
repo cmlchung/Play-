@@ -12,6 +12,9 @@ namespace Iop
 		public:
 			virtual ~CDirectoryDevice() = default;
 
+			static void SetGlobalReadOnly(bool);
+			static bool IsGlobalReadOnly();
+
 			Framework::CStream* GetFile(uint32, const char*) override;
 			DirectoryIteratorPtr GetDirectory(const char*) override;
 			void MakeDirectory(const char*) override;

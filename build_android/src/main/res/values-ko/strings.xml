@@ -79,8 +79,6 @@
 	<string name="pref_emu_audio_enable_output_title">오디오 출력 활성화</string>
 	<string name="pref_emu_audio_enable_output_summary">오디오 출력을 활성화합니다</string>
 
-	<string name="pref_emu_audio_spublockcount_title">버퍼 크기</string>
-
 	<string name="preferences_screen_ui">UI 설정</string>
 
 	<string name="preferences_ui">저장소 옵션</string>

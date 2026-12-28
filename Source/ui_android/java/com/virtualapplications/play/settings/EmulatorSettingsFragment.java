@@ -9,6 +9,7 @@ import androidx.preference.ListPreference;
 import androidx.preference.Preference;
 import androidx.preference.PreferenceFragmentCompat;
 import androidx.preference.PreferenceGroup;
+import androidx.preference.SeekBarPreference;
 import androidx.preference.SwitchPreferenceCompat;
 
 public class EmulatorSettingsFragment extends PreferenceFragmentCompat
@@ -43,6 +44,11 @@ public class EmulatorSettingsFragment extends PreferenceFragmentCompat
 				final int val = Integer.parseInt(listBoxPref.getValue());
 				SettingsManager.setPreferenceInteger(listBoxPref.getKey(), val);
 			}
+			else if(pref instanceof SeekBarPreference)
+			{
+				final SeekBarPreference seekPref = (SeekBarPreference)pref;
+				SettingsManager.setPreferenceInteger(seekPref.getKey(), seekPref.getValue());
+			}
 			else if(pref instanceof PreferenceGroup)
 			{
 				readFromPreferences((PreferenceGroup)pref);
@@ -65,6 +71,11 @@ public class EmulatorSettingsFragment extends PreferenceFragmentCompat
 				final ListPreference listBoxPref = (ListPreference)pref;
 				final String val = String.valueOf(SettingsManager.getPreferenceInteger(listBoxPref.getKey()));
 				listBoxPref.setValue(val);
+			}
+			else if(pref instanceof SeekBarPreference)
+			{
+				final SeekBarPreference seekPref = (SeekBarPreference)pref;
+				seekPref.setValue(SettingsManager.getPreferenceInteger(seekPref.getKey()));
 			}
 			else if(pref instanceof PreferenceGroup)
 			{

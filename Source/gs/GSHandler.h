@@ -18,10 +18,32 @@
 class CFrameDump;
 class CGsPacketMetadata;
 class CINTC;
+struct CPlayExtensionAccess;
 
 #define PREF_CGSHANDLER_PRESENTATION_MODE "renderer.presentationmode"
 #define PREF_CGSHANDLER_GS_RAM_READS_ENABLED "renderer.ramreads.enabled"
 #define PREF_CGSHANDLER_WIDESCREEN "renderer.widescreen"
+#define PREF_CGSHANDLER_VULKAN_PRESENT_MODE "renderer.vulkan.presentmode"
+#define PREF_CGSHANDLER_POSTPROCESS_MODE "renderer.postprocess"
+#define PREF_CGSHANDLER_RESOLUTION_FACTOR "renderer.opengl.resfactor"
+
+struct GS_RESOLUTION_SCALE
+{
+	uint32 num = 1;
+	uint32 den = 1;
+};
+
+inline GS_RESOLUTION_SCALE DecodeResolutionScale(int prefValue)
+{
+	if(prefValue == 125) return {5, 4};
+	if(prefValue == 150) return {3, 2};
+	if(prefValue <= 1) return {1, 1};
+	if(prefValue == 2) return {2, 1};
+	if(prefValue == 3) return {3, 1};
+	if(prefValue == 4) return {4, 1};
+	if(prefValue >= 8) return {8, 1};
+	return {static_cast<uint32>(prefValue), 1};
+}
 
 enum GS_REGS
 {
@@ -81,6 +103,7 @@ enum GS_REGS
 
 class CGSHandler
 {
+	friend struct CPlayExtensionAccess;
 public:
 	enum RAMSIZE
 	{
@@ -98,6 +121,22 @@ public:
 		PRESENTATION_MODE_FILL,
 		PRESENTATION_MODE_FIT,
 		PRESENTATION_MODE_ORIGINAL
+	};
+
+	enum VULKAN_PRESENT_MODE
+	{
+		VULKAN_PRESENT_MODE_MAILBOX = 0,
+		VULKAN_PRESENT_MODE_IMMEDIATE = 1,
+		VULKAN_PRESENT_MODE_FIFO = 2,
+	};
+
+	enum POSTPROCESS_MODE
+	{
+		POSTPROCESS_NONE = 0,
+		POSTPROCESS_BILINEAR = 1,
+		POSTPROCESS_SHARP_BILINEAR = 2,
+		POSTPROCESS_CAS = 3,
+		POSTPROCESS_FXAA = 4,
 	};
 
 	enum PRIVATE_REGISTER
@@ -827,6 +866,7 @@ public:
 	void SetIntc(CINTC*);
 	void Reset();
 	virtual void SetPresentationParams(const PRESENTATION_PARAMS&);
+	void SetWidescreenOverride(int);
 	PRESENTATION_VIEWPORT GetPresentationViewport() const;
 
 	virtual void SaveState(Framework::CZipArchiveWriter&);
@@ -848,6 +888,7 @@ public:
 
 	void SetHBlank();
 	void SetVBlank();
+	void SetVBlankNoFlip();
 	void ResetVBlank();
 
 	void FeedImageData(const void*, uint32);
@@ -1099,6 +1140,7 @@ protected:
 	uint64 m_nSIGLBLID;           //0x12001080
 
 	PRESENTATION_PARAMS m_presentationParams;
+	std::atomic<int> m_widescreenOverride = -1;
 
 	TRXCONTEXT m_trxCtx;
 

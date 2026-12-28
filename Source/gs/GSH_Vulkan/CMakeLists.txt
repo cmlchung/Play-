@@ -52,6 +52,8 @@ add_library(gsh_vulkan STATIC
 	GSH_VulkanPipelineCache.h
 	GSH_VulkanPresent.cpp
 	GSH_VulkanPresent.h
+	GSH_VulkanTextureCache.cpp
+	GSH_VulkanTextureCache.h
 	GSH_VulkanTransferHost.cpp
 	GSH_VulkanTransferHost.h
 	GSH_VulkanTransferLocal.cpp

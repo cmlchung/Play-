@@ -4,6 +4,11 @@
 #include "PS2VM.h"
 #include "PS2VM_Preferences.h"
 #include "../ArcadeDefinition.h"
+#include "../ArcadeUtils.h"
+#ifdef __ANDROID__
+#include "android/ContentStream.h"
+#include "android/ContentUtils.h"
+#endif
 
 #include "iop/namco_sys147/Iop_NamcoNANDDevice.h"
 #include "iop/namco_sys147/Iop_NamcoSys147.h"
@@ -14,7 +19,28 @@ void CNamcoSys147Driver::PrepareEnvironment(CPS2VM* virtualMachine, const ARCADE
 	fs::path arcadeRomPath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ARCADEROMS_DIRECTORY);
 
 	fs::path nandPath = arcadeRomPath / baseId / def.nandFileName;
-	if(!fs::exists(nandPath))
+	bool nandFound = fs::exists(nandPath);
+#ifdef __ANDROID__
+	if(!nandFound)
+	{
+		if(auto safPath = ArcadeUtils::FindAndroidArcadeRomFile(baseId, def.nandFileName); !safPath.empty())
+		{
+			nandPath = safPath;
+			nandFound = true;
+		}
+		else if(fs::exists(arcadeRomPath / def.nandFileName))
+		{
+			nandPath = arcadeRomPath / def.nandFileName;
+			nandFound = true;
+		}
+		else if(auto safFlatPath = ArcadeUtils::FindAndroidArcadeRomFile("", def.nandFileName); !safFlatPath.empty())
+		{
+			nandPath = safFlatPath;
+			nandFound = true;
+		}
+	}
+#endif
+	if(!nandFound)
 	{
 		throw std::runtime_error(string_format("Failed to find '%s' in game's directory.", def.nandFileName.c_str()));
 	}
@@ -22,7 +48,19 @@ void CNamcoSys147Driver::PrepareEnvironment(CPS2VM* virtualMachine, const ARCADE
 	auto iopBios = dynamic_cast<CIopBios*>(virtualMachine->m_iop->m_bios.get());
 	for(const auto& mount : def.nandMounts)
 	{
-		iopBios->GetIoman()->RegisterDevice(mount.first.c_str(), std::make_shared<Iop::Namco::CNamcoNANDDevice>(std::make_unique<Framework::CStdStream>(nandPath.string().c_str(), "rb"), mount.second));
+		std::unique_ptr<Framework::CStream> nandStream;
+#ifdef __ANDROID__
+		if(Framework::Android::CContentUtils::IsContentPath(nandPath))
+		{
+			auto uri = Framework::Android::CContentUtils::BuildUriFromPath(nandPath);
+			nandStream = std::make_unique<Framework::Android::CContentStream>(uri.c_str(), "r");
+		}
+		else
+#endif
+		{
+			nandStream = std::make_unique<Framework::CStdStream>(nandPath.string().c_str(), "rb");
+		}
+		iopBios->GetIoman()->RegisterDevice(mount.first.c_str(), std::make_shared<Iop::Namco::CNamcoNANDDevice>(std::move(nandStream), mount.second));
 	}
 
 	{

@@ -201,21 +201,24 @@ Framework::Vulkan::CShaderModule CClutLoad::CreateLoadShader(const PIPELINE_CAPS
 				colorPos = clutOffset + NewInt2(inputInvocationId->x(), NewInt(b, 0));
 			}
 
+			const uint32 planeCount = m_context->GetPlaneCount();
 			switch(caps.cpsm)
 			{
 			case CGSHandler::PSMCT32:
 			case CGSHandler::PSMCT24:
 			{
-				auto colorAddress = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(
-				    b, swizzleTable, clutBufPtr, clutBufWidth, colorPos);
+				auto colorAddress = CMemoryUtils::ScaleByteAddress(
+				    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT32>(b, swizzleTable, clutBufPtr, clutBufWidth, colorPos),
+				    NewInt(b, 0), planeCount);
 				colorPixel = CMemoryUtils::Memory_Read32(b, memoryBuffer, colorAddress);
 			}
 			break;
 			case CGSHandler::PSMCT16:
 			case CGSHandler::PSMCT16S:
 			{
-				auto colorAddress = CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(
-				    b, swizzleTable, clutBufPtr, clutBufWidth, colorPos);
+				auto colorAddress = CMemoryUtils::ScaleByteAddress(
+				    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(b, swizzleTable, clutBufPtr, clutBufWidth, colorPos),
+				    NewInt(b, 0), planeCount);
 				colorPixel = CMemoryUtils::Memory_Read16(b, memoryBuffer, colorAddress);
 			}
 			break;

@@ -245,6 +245,34 @@
         <widget class="QLineEdit" name="lineEdit_arcadeIOServerPort"/>
        </item>
        <item>
+        <widget class="QLabel" name="label_arcadeEthernetPort">
+         <property name="text">
+          <string>Arcade USB Ethernet Listen Port:</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLineEdit" name="lineEdit_arcadeEthernetPort">
+         <property name="placeholderText">
+          <string>Auto (12460-12463)</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="label_arcadeEthernetTarget">
+         <property name="text">
+          <string>Arcade USB Ethernet Target IP/Host:</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLineEdit" name="lineEdit_arcadeEthernetTarget">
+         <property name="placeholderText">
+          <string>Default (127.0.0.1)</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <spacer name="verticalSpacer_2">
          <property name="orientation">
           <enum>Qt::Vertical</enum>
@@ -272,12 +300,27 @@
         <widget class="QComboBox" name="comboBox_res_multiplyer">
          <item>
           <property name="text">
-           <string>1x (~480)</string>
+           <string>1x (~480p)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>1.25x (~600p)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>1.5x (~720p)</string>
           </property>
          </item>
          <item>
           <property name="text">
            <string>2x (~960p)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>3x (~1440p)</string>
           </property>
          </item>
          <item>
@@ -288,11 +331,6 @@
          <item>
           <property name="text">
            <string>8x (~4320p / 8k)</string>
-          </property>
-         </item>
-         <item>
-          <property name="text">
-           <string>16x (~7680p / 16k)</string>
           </property>
          </item>
         </widget>
@@ -348,6 +386,42 @@
         </widget>
        </item>
        <item>
+        <widget class="QLabel" name="label_postprocess_mode">
+         <property name="text">
+          <string>Post-Processing:</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="comboBox_postprocess_mode">
+         <item>
+          <property name="text">
+           <string>Nearest (Raw)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>Bilinear (Default)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>Sharp Bilinear</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>AMD CAS (Sharpening)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>FXAA (Anti-Aliasing)</string>
+          </property>
+         </item>
+        </widget>
+       </item>
+       <item>
         <widget class="QWidget" name="gs_option_widget" native="true">
          <layout class="QGridLayout" name="gridLayout_2">
           <property name="leftMargin">
@@ -383,6 +457,32 @@
            <widget class="QComboBox" name="comboBox_vulkan_device"/>
           </item>
           <item row="4" column="0">
+           <widget class="QLabel" name="label_vulkan_present_mode">
+            <property name="text">
+             <string>Vulkan Present Mode:</string>
+            </property>
+           </widget>
+          </item>
+          <item row="5" column="0">
+           <widget class="QComboBox" name="comboBox_vulkan_present_mode">
+            <item>
+             <property name="text">
+              <string>Mailbox (Low Latency, No Tearing)</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>Immediate (Lowest Latency, May Tear)</string>
+             </property>
+            </item>
+            <item>
+             <property name="text">
+              <string>FIFO (VSync)</string>
+             </property>
+            </item>
+           </widget>
+          </item>
+          <item row="6" column="0">
            <widget class="QLabel" name="label_5">
             <property name="text">
              <string>Warning: Changing these settings during gameplay can produce unexpected results.</string>
@@ -433,26 +533,113 @@
         </widget>
        </item>
        <item>
-        <widget class="QLabel" name="label_4">
+        <widget class="QCheckBox" name="checkBox_mute_focus_lost">
          <property name="text">
-          <string>Buffer Size:</string>
+          <string>Mute when window loses focus</string>
          </property>
         </widget>
        </item>
        <item>
-        <widget class="QSpinBox" name="spinBox_spuBlockCount">
-         <property name="minimum">
-          <number>10</number>
+        <layout class="QHBoxLayout" name="horizontalLayout_audio_volume">
+         <item>
+          <widget class="QLabel" name="label_audio_volume">
+           <property name="text">
+            <string>Master Volume:</string>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QSlider" name="horizontalSlider_audio_volume">
+           <property name="minimum">
+            <number>0</number>
+           </property>
+           <property name="maximum">
+            <number>100</number>
+           </property>
+           <property name="singleStep">
+            <number>5</number>
+           </property>
+           <property name="pageStep">
+            <number>10</number>
+           </property>
+           <property name="value">
+            <number>100</number>
+           </property>
+           <property name="orientation">
+            <enum>Qt::Horizontal</enum>
+           </property>
+          </widget>
+         </item>
+         <item>
+          <widget class="QLabel" name="label_audio_volume_value">
+           <property name="minimumSize">
+            <size>
+             <width>36</width>
+             <height>0</height>
+            </size>
+           </property>
+           <property name="text">
+            <string>100%</string>
+           </property>
+           <property name="alignment">
+            <set>Qt::AlignRight|Qt::AlignVCenter</set>
+           </property>
+          </widget>
+         </item>
+        </layout>
+       </item>
+       <item>
+        <widget class="QLabel" name="label_audio_latency">
+         <property name="text">
+          <string>Audio Latency:</string>
          </property>
-         <property name="maximum">
-          <number>400</number>
-         </property>
-         <property name="singleStep">
-          <number>10</number>
-         </property>
-         <property name="value">
-          <number>400</number>
-         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QComboBox" name="comboBox_audio_latency">
+         <item>
+          <property name="text">
+           <string>Low</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>Balanced (Default)</string>
+          </property>
+         </item>
+         <item>
+          <property name="text">
+           <string>High</string>
+          </property>
+         </item>
+        </widget>
+       </item>
+       <item>
+        <widget class="QWidget" name="audio_device_widget" native="true">
+         <layout class="QVBoxLayout" name="verticalLayout_audio_device">
+          <property name="leftMargin">
+           <number>0</number>
+          </property>
+          <property name="topMargin">
+           <number>0</number>
+          </property>
+          <property name="rightMargin">
+           <number>0</number>
+          </property>
+          <property name="bottomMargin">
+           <number>0</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="label_audio_device">
+            <property name="text">
+             <string>Output Device:</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QComboBox" name="comboBox_audio_device"/>
+          </item>
+         </layout>
         </widget>
        </item>
        <item>

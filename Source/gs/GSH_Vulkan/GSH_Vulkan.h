@@ -8,6 +8,7 @@
 #include "GSH_VulkanClutLoad.h"
 #include "GSH_VulkanDraw.h"
 #include "GSH_VulkanPresent.h"
+#include "GSH_VulkanTextureCache.h"
 #include "GSH_VulkanTransferHost.h"
 #include "GSH_VulkanTransferLocal.h"
 #include <vector>
@@ -59,6 +60,7 @@ protected:
 	void InitializeImpl() override;
 	void ReleaseImpl() override;
 	void ResetImpl() override;
+	void NotifyPreferencesChangedImpl() override;
 	void MarkNewFrame() override;
 	void FlipImpl(const DISPLAY_INFO&) override;
 	void BeginTransferWrite() override;
@@ -148,6 +150,13 @@ private:
 	void CreateDescriptorPool();
 	void CreateMemoryBuffer();
 	void CreateClutBuffer();
+	void CreatePipelineObjects();
+	void CreateMemorySyncPipelines();
+	void DestroyMemorySyncPipelines();
+	GS_RESOLUTION_SCALE GetDesiredResolutionScale() const;
+	void UploadMemoryCacheToAllPlanes();
+	void DownloadMemoryCacheFromPlane0();
+	void RecreateResolutionResources(GS_RESOLUTION_SCALE);
 
 	void ProcessPrim(uint64);
 	void VertexKick(uint8, uint64);
@@ -233,8 +242,15 @@ private:
 	GSH_Vulkan::ClutLoadPtr m_clutLoad;
 	GSH_Vulkan::DrawPtr m_draw;
 	GSH_Vulkan::PresentPtr m_present;
+	GSH_Vulkan::TextureCachePtr m_textureCache;
 	GSH_Vulkan::TransferHostPtr m_transferHost;
 	GSH_Vulkan::TransferLocalPtr m_transferLocal;
+
+	VkDescriptorSetLayout m_memorySyncDescSetLayout = VK_NULL_HANDLE;
+	VkPipelineLayout m_memorySyncPipelineLayout = VK_NULL_HANDLE;
+	VkPipeline m_expandMemoryPipeline = VK_NULL_HANDLE;
+	VkPipeline m_extractMemoryPipeline = VK_NULL_HANDLE;
+	VkDescriptorSet m_memorySyncDescSet = VK_NULL_HANDLE;
 
 	uint8* m_memoryCache = nullptr;
 
@@ -255,6 +271,44 @@ private:
 	uint32 m_nextClutCacheIndex = 0;
 	uint32 m_lastClutFillCacheIndex = -1;
 	uint32 m_lastClutFillPointer = 0;
+	bool m_activeClutValid = false;
+	CLUTKEY m_activeClutKey;
+	uint32 m_activeClutBufPtr = 0;
+	uint32 m_activeClutBufferOffset = 0;
+	GSH_Vulkan::CTextureCache::VRAM_PAGE_STATE m_vramPageState;
+
+	// Fast-path caches to avoid per-triangle work in SetRenderingContext
+	struct LAST_FB_NOTIFY
+	{
+		uint32 addr = ~0u;
+		uint32 width = 0;
+		uint32 height = 0;
+		uint32 psm = ~0u;
+		uint64 hostGen = ~0ULL;
+	};
+	LAST_FB_NOTIFY m_lastFbNotify;
+	LAST_FB_NOTIFY m_lastDepthNotify;
+
+	struct LAST_HW_TEX_LOOKUP
+	{
+		bool valid = false;
+		uint64 tex0 = 0;
+		uint64 tex1 = 0;
+		uint64 clamp = 0;
+		uint64 texA = 0;
+		uint32 fbFormat = 0;
+		uint32 depthFormat = 0;
+		bool needsTextureCopy = false;
+		bool clutValid = false;
+		uint64 clutKey = 0;
+		uint32 clutOffset = 0;
+		uint64 vramWriteGen = ~0ULL;
+		VkDescriptorSet descSet = VK_NULL_HANDLE;
+		uint32 regionClampU = 0;
+		uint32 regionClampV = 0;
+	};
+	LAST_HW_TEX_LOOKUP m_lastHwTexLookup;
+
 	std::vector<uint8> m_xferBuffer;
 	std::map<uint64, LOCAL_TO_HOST_XFER_HISTORY> m_xferHistory;
 

@@ -3,10 +3,10 @@
 	url = https://github.com/jpd002/Play-Dependencies.git
 [submodule "deps/Framework"]
 	path = deps/Framework
-	url = https://github.com/jpd002/Play--Framework.git
+	url = https://github.com/cmlchung/Play--Framework.git
 [submodule "deps/CodeGen"]
 	path = deps/CodeGen
-	url = https://github.com/jpd002/Play--CodeGen.git
+	url = https://github.com/cmlchung/Play--CodeGen.git
 [submodule "deps/Nuanceur"]
 	path = deps/Nuanceur
 	url = https://github.com/jpd002/Nuanceur.git
@@ -16,3 +16,6 @@
 [submodule "deps/AltKit"]
 	path = deps/AltKit
 	url = https://github.com/jpd002/AltKit.git
+[submodule "deps/gsd-lobby-client"]
+	path = deps/gsd-lobby-client
+	url = https://github.com/cmlchung/gsd-lobby-client.git

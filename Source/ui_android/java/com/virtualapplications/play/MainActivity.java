@@ -41,6 +41,7 @@ import static com.virtualapplications.play.BootablesInterop.getBootables;
 import static com.virtualapplications.play.BootablesInterop.setLastBootedTime;
 import static com.virtualapplications.play.BootablesInterop.SORT_RECENT;
 import static com.virtualapplications.play.BootablesInterop.SORT_HOMEBREW;
+import static com.virtualapplications.play.BootablesInterop.SORT_ARCADE;
 import static com.virtualapplications.play.BootablesInterop.SORT_NONE;
 import static com.virtualapplications.play.Constants.PREF_UI_CLEAR_UNAVAILABLE;
 import static com.virtualapplications.play.Constants.PREF_UI_EXPORT_DATA_FILES;
@@ -57,6 +58,8 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 	private int sortMethod = SORT_NONE;
 	private String navSubtitle;
 	private Toolbar toolbar;
+	private boolean launchedDefaultLobby = false;
+	private static final String STATE_LAUNCHED_DEFAULT_LOBBY = "launched_default_lobby";
 
 	static final int g_settingsRequestCode = 0xDEAD;
 	static final int g_folderPickerRequestCode = 0xBEEF;
@@ -68,6 +71,10 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 	{
 		super.onCreate(savedInstanceState);
 		//Log.w(Constants.TAG, "MainActivity - onCreate");
+		if(savedInstanceState != null)
+		{
+			launchedDefaultLobby = savedInstanceState.getBoolean(STATE_LAUNCHED_DEFAULT_LOBBY, false);
+		}
 
 		currentOrientation = getResources().getConfiguration().orientation;
 
@@ -103,8 +110,8 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		));
 //		}
 
-		//We can't request WRITE_EXTERNAL_STORAGE permission on SDK < 33 (we don't necessarily need it anyways)
-		if((Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) && (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED))
+		//Only request WRITE_EXTERNAL_STORAGE on Android 10 (API 29) and below (Android 11+ uses SAF)
+		if((Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) && (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED))
 		{
 			ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, Constants.READ_WRITE_PERMISSION);
 		}
@@ -112,6 +119,13 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		{
 			Startup();
 		}
+	}
+
+	@Override
+	protected void onSaveInstanceState(@NonNull Bundle outState)
+	{
+		super.onSaveInstanceState(outState);
+		outState.putBoolean(STATE_LAUNCHED_DEFAULT_LOBBY, launchedDefaultLobby);
 	}
 
 	@Override
@@ -146,6 +160,7 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		Intent intent = getIntent();
 		if(intent.getAction() != null && intent.getAction().equals(Intent.ACTION_VIEW))
 		{
+			launchedDefaultLobby = true;
 			try
 			{
 				Uri uri = intent.getData();
@@ -230,6 +245,12 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 				.setNegativeButton(android.R.string.cancel, null)
 				.create()
 				.show();
+	}
+
+	private void displayLobbyActivity()
+	{
+		Intent intent = new Intent(getApplicationContext(), LobbyActivity.class);
+		startActivity(intent);
 	}
 
 	private void displaySettingsActivity()
@@ -333,6 +354,10 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 			sortMethod = SORT_HOMEBREW;
 			navSubtitle = getString(R.string.file_list_homebrew);
 			break;
+		case SORT_ARCADE:
+			sortMethod = SORT_ARCADE;
+			navSubtitle = getString(R.string.file_list_arcade);
+			break;
 		case SORT_NONE:
 		default:
 			sortMethod = SORT_NONE;
@@ -358,12 +383,15 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		switch(position)
 		{
 		case 0:
-			displaySettingsActivity();
+			displayLobbyActivity();
 			break;
 		case 1:
-			displayFolderPicker();
+			displaySettingsActivity();
 			break;
 		case 2:
+			displayFolderPicker();
+			break;
+		case 3:
 			displayAboutDialog();
 			break;
 		}
@@ -447,19 +475,26 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		}
 	}
 
-	private void scanContentFolder(DocumentFile folderDoc)
+	private void scanContentFolder(DocumentFile folderDoc, String relativePrefix)
 	{
+		if(folderDoc == null) return;
 		for(DocumentFile fileDoc : folderDoc.listFiles())
 		{
 			try
 			{
+				String name = fileDoc.getName();
 				if(fileDoc.isDirectory())
 				{
-					scanContentFolder(fileDoc);
+					String nextPrefix = (name != null) ? (relativePrefix + name + "/") : relativePrefix;
+					scanContentFolder(fileDoc, nextPrefix);
 				}
 				else
 				{
 					String docUriString = fileDoc.getUri().toString();
+					if(name != null)
+					{
+						BootablesInterop.registerArcadeRomFile(relativePrefix + name, docUriString);
+					}
 					if(!BootablesInterop.tryRegisterBootable(docUriString))
 					{
 						Log.w(Constants.TAG, String.format("scanContentFolder: Failed to register '%s'.", docUriString));
@@ -510,6 +545,8 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 		@Override
 		protected List<Bootable> doInBackground(String... paths)
 		{
+			BootablesInterop.clearArcadeRomFiles();
+
 			//With scoped storage on Android 30, it's not possible to scan the device's filesystem
 			if(Build.VERSION.SDK_INT < Build.VERSION_CODES.R)
 			{
@@ -532,12 +569,15 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 				for(UriPermission uriPermission : uriPermissions)
 				{
 					DocumentFile folderDoc = DocumentFile.fromTreeUri(MainActivity.this, uriPermission.getUri());
-					scanContentFolder(folderDoc);
+					String rootPrefix = (folderDoc != null && folderDoc.getName() != null) ? (folderDoc.getName() + "/") : "";
+					scanContentFolder(folderDoc, rootPrefix);
 				}
 
 				updateProgressText(getString(R.string.search_games_fetching_titles));
 				BootablesInterop.fetchGameTitles();
 			}
+
+			BootablesInterop.registerArcadeMachines();
 
 			updateProgressText(getString(R.string.search_games_fetching));
 			Bootable[] bootables = getBootables(sortMethod);
@@ -564,6 +604,11 @@ public class MainActivity extends AppCompatActivity implements NavigationDrawerF
 				{
 					//We don't really care if we get an exception while dismissing
 				}
+			}
+			if(!launchedDefaultLobby && !isFinishing() && !isDestroyed())
+			{
+				launchedDefaultLobby = true;
+				startActivity(new Intent(MainActivity.this, LobbyActivity.class));
 			}
 		}
 	}

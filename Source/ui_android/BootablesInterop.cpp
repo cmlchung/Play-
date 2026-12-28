@@ -1,6 +1,9 @@
+#include "../ui_shared/ArcadeUtils.h"
 #include "../ui_shared/BootablesProcesses.h"
 #include "../ui_shared/BootablesDbClient.h"
 #include "ui_shared/BootableUtils.h"
+#include "AppConfig.h"
+#include "../PS2VM_Preferences.h"
 #include "com_virtualapplications_play_Bootable.h"
 #include "NativeShared.h"
 
@@ -114,6 +117,57 @@ extern "C" JNIEXPORT jboolean Java_com_virtualapplications_play_BootablesInterop
 {
 	auto bootablePath = fs::path(GetStringFromJstring(env, bootablePathString));
 	return BootableUtils::IsBootableExecutablePath(bootablePath);
+}
+
+extern "C" JNIEXPORT jboolean Java_com_virtualapplications_play_BootablesInterop_IsBootableArcadeDefPath(JNIEnv* env, jclass clazz, jstring bootablePathString)
+{
+	auto bootablePath = fs::path(GetStringFromJstring(env, bootablePathString));
+	return BootableUtils::IsBootableArcadeDefPath(bootablePath);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_BootablesInterop_clearArcadeRomFiles(JNIEnv* env, jclass clazz)
+{
+	ArcadeUtils::ClearAndroidArcadeRomFiles();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_BootablesInterop_registerArcadeRomFile(JNIEnv* env, jclass clazz, jstring relativePathString, jstring fileUriString)
+{
+	auto relativePath = GetStringFromJstring(env, relativePathString);
+	auto fileUri = GetStringFromJstring(env, fileUriString);
+	ArcadeUtils::RegisterAndroidArcadeRomFile(relativePath, fileUri);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_virtualapplications_play_BootablesInterop_registerArcadeMachines(JNIEnv* env, jclass clazz)
+{
+	try
+	{
+		ArcadeUtils::RegisterArcadeMachines();
+	}
+	catch(const std::exception& exception)
+	{
+		Log_Error("Caught an exception in registerArcadeMachines: '%s'\r\n", exception.what());
+	}
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_BootablesInterop_findArcadeRomFile(JNIEnv* env, jclass clazz, jstring subDirString, jstring fileNameString)
+{
+	auto subDir = GetStringFromJstring(env, subDirString);
+	auto fileName = GetStringFromJstring(env, fileNameString);
+
+	fs::path arcadeRomPath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_ARCADEROMS_DIRECTORY);
+	fs::path directPath = subDir.empty() ? (arcadeRomPath / fileName) : (arcadeRomPath / subDir / fileName);
+	if(fs::exists(directPath))
+	{
+		return env->NewStringUTF(directPath.string().c_str());
+	}
+
+	auto safPath = ArcadeUtils::FindAndroidArcadeRomFile(subDir, fileName);
+	if(!safPath.empty())
+	{
+		return env->NewStringUTF(safPath.string().c_str());
+	}
+
+	return env->NewStringUTF("");
 }
 
 extern "C" JNIEXPORT jboolean Java_com_virtualapplications_play_BootablesInterop_DoesBootableExist(JNIEnv* env, jclass clazz, jstring bootablePathString)

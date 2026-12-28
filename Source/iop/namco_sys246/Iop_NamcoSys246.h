@@ -56,6 +56,24 @@ namespace Iop
 			void SetScreenPosition(float, float) override;
 			void ReleaseScreenPosition() override;
 
+			void SetSpectatorInputMute(bool muted)
+			{
+				m_spectatorInputMute = muted;
+			}
+
+			bool IsButtonPressed(unsigned int padNumber, PS2::CControllerInfo::BUTTON button) const
+			{
+				if(padNumber >= JVS_PLAYER_COUNT || button >= PS2::CControllerInfo::MAX_BUTTONS) return false;
+				if(button < 32 && ((m_rawButtonState[padNumber] & (1u << button)) != 0))
+				{
+					return true;
+				}
+				const uint16 bit = m_jvsButtonBits[button];
+				if(bit == 0) return false;
+				const uint16 live = m_jvsButtonState[padNumber] | ((m_jvsMode != JVS_MODE::DRIVE) ? m_jvsAnalogButtonState[padNumber] : 0);
+				return (live & bit) != 0;
+			}
+
 		private:
 			enum MODULE_ID
 			{
@@ -124,6 +142,7 @@ namespace Iop
 
 			void ProcessJvsPacket(const uint8*, uint8*);
 			void ProcessBgStrPacket(const uint8*, uint8*, int);
+			void UpdateAnalogDpadState(unsigned int);
 
 			static fs::path GetArcadeSavePath();
 			void ProcessMemRequest(uint8*, uint32);
@@ -147,6 +166,13 @@ namespace Iop
 
 			std::array<uint16, PS2::CControllerInfo::MAX_BUTTONS> m_jvsButtonBits = {};
 			uint16 m_jvsButtonState[JVS_PLAYER_COUNT] = {};
+			uint16 m_jvsAnalogButtonState[JVS_PLAYER_COUNT] = {};
+			uint32 m_rawButtonState[JVS_PLAYER_COUNT] = {};
+			bool m_spectatorInputMute = false;
+			uint8 m_jvsAnalogLeftX[JVS_PLAYER_COUNT] = {0x7F, 0x7F};
+			uint8 m_jvsAnalogLeftY[JVS_PLAYER_COUNT] = {0x7F, 0x7F};
+			uint16 m_jvsLastReported[JVS_PLAYER_COUNT] = {};
+			uint16 m_jvsSawOpposite[JVS_PLAYER_COUNT] = {};
 			uint16 m_jvsSystemButtonState = 0;
 			uint16 m_jvsScreenPosX = 0x7FFF;
 			uint16 m_jvsScreenPosY = 0x7FFF;

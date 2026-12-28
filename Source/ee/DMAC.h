@@ -6,11 +6,13 @@
 #include "Dmac_Channel.h"
 
 class CMIPS;
+struct CPlayExtensionAccess;
 
 class CDMAC
 {
 public:
 	friend class Dmac::CChannel;
+	friend struct CPlayExtensionAccess;
 
 	enum CHANNEL_ID
 	{

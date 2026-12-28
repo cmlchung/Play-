@@ -111,6 +111,13 @@ void CDraw::SetTextureParams(uint32 bufAddr, uint32 bufWidth, uint32 width, uint
 	m_pushConstants.texCsa = csa;
 }
 
+void CDraw::SetHardwareTexture(VkDescriptorSet descSet)
+{
+	if(m_hardwareTextureDescSet == descSet) return;
+	FlushVertices();
+	m_hardwareTextureDescSet = descSet;
+}
+
 void CDraw::SetMipParams(const MipBufs& mipBufs, uint32 maxMip, float lodK, uint32 lodL)
 {
 	assert(m_pipelineCaps.textureUseDynamicMipLOD);
@@ -336,12 +343,16 @@ Framework::Vulkan::CShaderModule CDraw::CreateVertexShader(const PIPELINE_CAPS& 
 		auto outputTexCoord = CFloat4Lvalue(b.CreateOutput(Nuanceur::SEMANTIC_TEXCOORD, 3));
 		auto outputFog = CFloat4Lvalue(b.CreateOutput(Nuanceur::SEMANTIC_TEXCOORD, 4));
 
-		auto position = ((inputPosition->xy() + NewFloat2(b, 0.5f, 0.5f)) * NewFloat2(b, 2.f / DRAW_AREA_SIZE, 2.f / DRAW_AREA_SIZE) + NewFloat2(b, -1, -1));
+		const bool is1x = (m_context->resolutionScaleNum == 1 && m_context->resolutionScaleDen == 1);
+		const float scaleF = static_cast<float>(m_context->resolutionScaleNum) / static_cast<float>(m_context->resolutionScaleDen);
+		const float gridOffset = (is1x || (caps.primitiveType == PIPELINE_PRIMITIVE_POINT)) ? 0.5f : 0.0f;
+		auto position = ((inputPosition->xy() + NewFloat2(b, gridOffset, gridOffset)) * NewFloat2(b, 2.f / DRAW_AREA_SIZE, 2.f / DRAW_AREA_SIZE) + NewFloat2(b, -1, -1));
 
 		outputPosition = NewFloat4(position, NewFloat2(b, 0.f, 1.f));
 		if(caps.primitiveType == PIPELINE_PRIMITIVE_POINT)
 		{
-			outputPointSize = NewFloat(b, 1.0f);
+			const float pointSize = (scaleF < m_context->maxPointSize) ? scaleF : m_context->maxPointSize;
+			outputPointSize = NewFloat(b, pointSize);
 		}
 		outputDepth = ToFloat(inputDepth) / NewFloat4(b, DEPTH_MAX, DEPTH_MAX, DEPTH_MAX, DEPTH_MAX);
 		outputColor = inputColor->xyzw();

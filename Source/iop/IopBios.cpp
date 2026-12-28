@@ -265,6 +265,7 @@ void CIopBios::Reset(uint32 ramSize, const Iop::SifManPtr& sifMan)
 		m_powerOff = std::make_shared<Iop::CPowerOff>(*m_sifMan);
 		RegisterModule(m_powerOff);
 	}
+	m_usbd.reset();
 	{
 		m_usbd = std::make_shared<Iop::CUsbd>(*this, m_ram);
 		RegisterModule(m_usbd);
@@ -390,7 +391,27 @@ void CIopBios::LoadState(Framework::CZipArchiveReader& archive)
 		{
 			const auto& moduleState(moduleStatePair.second);
 			uint32 importTableAddress = moduleState.GetRegister32(STATE_MODULE_IMPORT_TABLE_ADDRESS);
-			auto module = std::make_shared<Iop::CDynamic>(reinterpret_cast<uint32*>(m_ram + importTableAddress));
+			//Validate guest IOP RAM bounds before constructing CDynamic (reads 5 header words + up to 1000 null-terminated export words)
+			if((importTableAddress & 3u) != 0 || importTableAddress + 24u > m_ramSize || importTableAddress + 24u < importTableAddress)
+			{
+				throw std::runtime_error("Invalid IOP module import table address in savestate.");
+			}
+			const uint32* exportTable = reinterpret_cast<const uint32*>(m_ram + importTableAddress);
+			const uint32 maxEntries = std::min<uint32>(1000u, (m_ramSize - importTableAddress) / sizeof(uint32) - 5u);
+			bool hasTerminator = false;
+			for(uint32 idx = 0; idx < maxEntries; ++idx)
+			{
+				if(exportTable[5u + idx] == 0)
+				{
+					hasTerminator = true;
+					break;
+				}
+			}
+			if(!hasTerminator && maxEntries < 1000u)
+			{
+				throw std::runtime_error("Unterminated IOP module export table near end of IOP RAM.");
+			}
+			auto module = std::make_shared<Iop::CDynamic>(exportTable);
 			FRAMEWORK_MAYBE_UNUSED bool result = RegisterModule(module);
 			assert(result);
 		}

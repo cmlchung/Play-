@@ -4,9 +4,11 @@
 
 class CGIF;
 class CINTC;
+struct CPlayExtensionAccess;
 
 class CVif1 : public CVif
 {
+	friend struct CPlayExtensionAccess;
 public:
 	CVif1(unsigned int, CVpu&, CGIF&, CINTC&, uint8*, uint8*);
 	virtual ~CVif1() = default;

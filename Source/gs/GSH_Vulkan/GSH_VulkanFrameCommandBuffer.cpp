@@ -53,6 +53,11 @@ void CFrameCommandBuffer::BeginFrame()
 	commandBufferBeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	result = m_context->device.vkBeginCommandBuffer(frame.commandBuffer, &commandBufferBeginInfo);
 	CHECKVULKANERROR(result);
+
+	for(const auto& writer : m_writers)
+	{
+		writer->OnBeginFrame();
+	}
 }
 
 void CFrameCommandBuffer::EndFrame()

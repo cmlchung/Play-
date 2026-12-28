@@ -4,6 +4,11 @@
 #include "PS2VM.h"
 #include "PS2VM_Preferences.h"
 #include "../ArcadeDefinition.h"
+#include "../ArcadeUtils.h"
+#ifdef __ANDROID__
+#include "android/ContentStream.h"
+#include "android/ContentUtils.h"
+#endif
 
 #include "StdStreamUtils.h"
 #include "DiskUtils.h"
@@ -41,7 +46,19 @@ void CNamcoSys246Driver::PrepareEnvironment(CPS2VM* virtualMachine, const ARCADE
 	{
 		fs::path hddPath = LocateImageFile(def, def.hddFileName);
 
-		auto imageStream = std::make_unique<CChdImageStream>(std::make_unique<Framework::CStdStream>(hddPath.string().c_str(), "rb"));
+		std::unique_ptr<Framework::CStream> rawHddStream;
+#ifdef __ANDROID__
+		if(Framework::Android::CContentUtils::IsContentPath(hddPath))
+		{
+			auto uri = Framework::Android::CContentUtils::BuildUriFromPath(hddPath);
+			rawHddStream = std::make_unique<Framework::Android::CContentStream>(uri.c_str(), "r");
+		}
+		else
+#endif
+		{
+			rawHddStream = std::make_unique<Framework::CStdStream>(hddPath.string().c_str(), "rb");
+		}
+		auto imageStream = std::make_unique<CChdImageStream>(std::move(rawHddStream));
 		if(imageStream->GetUnitSize() != Hdd::g_sectorSize)
 		{
 			throw std::runtime_error(string_format("Sector size mismatch in HDD image file ('%s'). Make sure the CHD file was created with the 'createhd' option.", def.hddFileName.c_str()));
@@ -179,25 +196,46 @@ std::vector<uint8> CNamcoSys246Driver::ReadDongleData(const ARCADE_MACHINE_DEF& 
 
 	for(const auto& dongleSearchInfo : dongleSearchInfos)
 	{
-		try
+		std::vector<fs::path> candidatePaths;
+		candidatePaths.push_back(arcadeRomPath / dongleSearchInfo.archiveFileName);
+#ifdef __ANDROID__
+		if(auto safPath = ArcadeUtils::FindAndroidArcadeRomFile("", dongleSearchInfo.archiveFileName); !safPath.empty())
 		{
-			fs::path arcadeRomArchivePath = arcadeRomPath / dongleSearchInfo.archiveFileName;
-			auto inputStream = Framework::CreateInputStdStream(arcadeRomArchivePath.native());
-			Framework::CZipArchiveReader archiveReader(inputStream);
-			auto header = archiveReader.GetFileHeader(dongleSearchInfo.donglePath.c_str());
-			if(!header)
-			{
-				continue;
-			}
-			auto fileStream = archiveReader.BeginReadFile(dongleSearchInfo.donglePath.c_str());
-			std::vector<uint8> dongleData;
-			dongleData.resize(header->uncompressedSize);
-			fileStream->Read(dongleData.data(), header->uncompressedSize);
-			return dongleData;
+			candidatePaths.push_back(safPath);
 		}
-		catch(...)
+#endif
+		for(const auto& arcadeRomArchivePath : candidatePaths)
 		{
-			//Something went wrong, continue with next search path...
+			try
+			{
+				std::unique_ptr<Framework::CStream> inputStream;
+#ifdef __ANDROID__
+				if(Framework::Android::CContentUtils::IsContentPath(arcadeRomArchivePath))
+				{
+					auto uri = Framework::Android::CContentUtils::BuildUriFromPath(arcadeRomArchivePath);
+					inputStream = std::make_unique<Framework::Android::CContentStream>(uri.c_str(), "r");
+				}
+				else
+#endif
+				{
+					inputStream = std::make_unique<Framework::CStdStream>(Framework::CreateInputStdStream(arcadeRomArchivePath.native()));
+				}
+				Framework::CZipArchiveReader archiveReader(*inputStream);
+				auto header = archiveReader.GetFileHeader(dongleSearchInfo.donglePath.c_str());
+				if(!header)
+				{
+					continue;
+				}
+				auto fileStream = archiveReader.BeginReadFile(dongleSearchInfo.donglePath.c_str());
+				std::vector<uint8> dongleData;
+				dongleData.resize(header->uncompressedSize);
+				fileStream->Read(dongleData.data(), header->uncompressedSize);
+				return dongleData;
+			}
+			catch(...)
+			{
+				//Something went wrong, continue with next search path...
+			}
 		}
 	}
 
@@ -227,7 +265,24 @@ fs::path CNamcoSys246Driver::LocateImageFile(const ARCADE_MACHINE_DEF& def, cons
 		{
 			return imagePath;
 		}
+#ifdef __ANDROID__
+		if(auto safPath = ArcadeUtils::FindAndroidArcadeRomFile(imageSearchPath, fileName); !safPath.empty())
+		{
+			return safPath;
+		}
+#endif
 	}
+
+#ifdef __ANDROID__
+	if(fs::exists(arcadeRomPath / fileName))
+	{
+		return arcadeRomPath / fileName;
+	}
+	if(auto safFlatPath = ArcadeUtils::FindAndroidArcadeRomFile("", fileName); !safFlatPath.empty())
+	{
+		return safFlatPath;
+	}
+#endif
 
 	auto message = string_format("Failed to find file '%s' in location(s):\n", fileName.c_str());
 	for(const auto& imageSearchPath : imageSearchPaths)

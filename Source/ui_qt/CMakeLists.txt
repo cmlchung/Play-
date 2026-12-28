@@ -55,6 +55,62 @@ if(USE_GSH_VULKAN)
 	)
 endif()
 
+set(USE_SDL3_DEFAULT OFF)
+if(TARGET_PLATFORM_WIN32 OR TARGET_PLATFORM_UNIX)
+	set(USE_SDL3_DEFAULT ON)
+endif()
+option(USE_SDL3 "Use SDL3 for gamepad input" ${USE_SDL3_DEFAULT})
+if(USE_SDL3)
+	find_package(SDL3 QUIET)
+	if(NOT SDL3_FOUND)
+		include(FetchContent)
+		set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+		set(SDL_STATIC ON CACHE BOOL "" FORCE)
+		set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+		set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+		set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+		set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+		if(TARGET_PLATFORM_WIN32)
+			set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+		else()
+			set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+		endif()
+		set(SDL_VIDEO OFF CACHE BOOL "" FORCE)
+		set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+		set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+		set(SDL_GPU OFF CACHE BOOL "" FORCE)
+		set(SDL_DIALOG OFF CACHE BOOL "" FORCE)
+		set(SDL_TRAY OFF CACHE BOOL "" FORCE)
+		set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+		set(SDL_POWER OFF CACHE BOOL "" FORCE)
+		set(SDL_OPENGL OFF CACHE BOOL "" FORCE)
+		set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+		set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+		set(SDL_OFFSCREEN OFF CACHE BOOL "" FORCE)
+		set(SDL_JOYSTICK ON CACHE BOOL "" FORCE)
+		set(SDL_HAPTIC ON CACHE BOOL "" FORCE)
+		set(SDL_HIDAPI ON CACHE BOOL "" FORCE)
+		FetchContent_Declare(
+			SDL3
+			GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+			GIT_TAG release-3.4.22
+			GIT_SHALLOW TRUE
+		)
+		FetchContent_MakeAvailable(SDL3)
+	endif()
+	if(TARGET SDL3::SDL3-static)
+		list(APPEND UI_QT_PROJECT_LIBS SDL3::SDL3-static)
+	else()
+		list(APPEND UI_QT_PROJECT_LIBS SDL3::SDL3)
+	endif()
+	list(APPEND UI_QT_DEFINITIONS_LIST HAS_SDL3=1)
+	set(SDL3_QT_SRC
+		InputProviderSDL.cpp
+		InputProviderSDL.h
+	)
+	message("Building with SDL3 gamepad support.")
+endif()
+
 if(TARGET_PLATFORM_UNIX)
 	find_package(LIBEVDEV)
 	if(LIBEVDEV_FOUND)
@@ -79,6 +135,16 @@ if(TARGET_PLATFORM_WIN32)
 		)
 	endif()
 	list(APPEND UI_QT_PROJECT_LIBS sh_waveout)
+	if(USE_SDL3)
+		if(NOT TARGET sh_sdl3)
+			add_subdirectory(
+				${CMAKE_CURRENT_SOURCE_DIR}/../sound/SH_SDL3
+				${CMAKE_CURRENT_BINARY_DIR}/SH_SDL3
+			)
+		endif()
+		list(APPEND UI_QT_PROJECT_LIBS sh_sdl3)
+		list(APPEND UI_QT_DEFINITIONS_LIST HAS_SDL3_AUDIO=1)
+	endif()
 endif()
 
 if(TARGET_PLATFORM_MACOS OR TARGET_PLATFORM_UNIX)
@@ -98,6 +164,8 @@ if(NOT TARGET ui_shared)
 	)
 endif()
 list(APPEND UI_QT_PROJECT_LIBS ui_shared)
+
+option(ENABLE_EMBEDDED_LOBBY "Build with embedded native Qt GSD Lobby" ${TARGET_PLATFORM_UNIX})
 
 set(QT_SOURCES
 	BootableModel.cpp
@@ -149,6 +217,7 @@ set(QT_SOURCES
 	VfsDevice.cpp
 	VfsDevice.h
 	${GSH_VULKAN_QT_SRC}
+	${SDL3_QT_SRC}
 )
 if(ENABLE_AMAZON_S3)
 	set(QT_SOURCES
@@ -197,8 +266,10 @@ if(TARGET_PLATFORM_WIN32)
 		${MANIFEST}
 	)
 	
-	list(APPEND UI_QT_PROJECT_LIBS dinput8)
-	list(APPEND UI_QT_PROJECT_LIBS xinput9_1_0)
+	if(NOT USE_SDL3)
+		list(APPEND UI_QT_PROJECT_LIBS dinput8)
+		list(APPEND UI_QT_PROJECT_LIBS xinput9_1_0)
+	endif()
 endif()
 	
 if(DEBUGGER_INCLUDED)
@@ -252,6 +323,80 @@ set(QT_RESOURCES
 
 set(QT_COMPONENTS Widgets Core)
 
+if(ENABLE_EMBEDDED_LOBBY)
+	# Embedded GSD Lobby build configuration (credentials via env/CMake vars, never in git)
+	set(LOBBY_SUBMODULE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../deps/gsd-lobby-client")
+	set(LOBBY_CLIENT_VERSION "1.1.3")
+	if(EXISTS "${LOBBY_SUBMODULE_DIR}/client.py")
+		file(STRINGS "${LOBBY_SUBMODULE_DIR}/client.py" _lobby_ver_lines REGEX "^APP_VERSION[ \t]*=")
+		if(_lobby_ver_lines)
+			list(GET _lobby_ver_lines 0 _lobby_ver_line)
+			string(REGEX REPLACE ".*APP_VERSION[ \t]*=[ \t]*\"([^\"]+)\".*" "\\1" LOBBY_CLIENT_VERSION "${_lobby_ver_line}")
+		endif()
+	endif()
+
+	set(_lobby_server_url "${LOBBY_SERVER_URL}")
+	if("${_lobby_server_url}" STREQUAL "" AND DEFINED ENV{SERVER_URL})
+		set(_lobby_server_url "$ENV{SERVER_URL}")
+	endif()
+	set(_lobby_secret "${LOBBY_SECRET}")
+	if("${_lobby_secret}" STREQUAL "" AND DEFINED ENV{LOBBY_SECRET})
+		set(_lobby_secret "$ENV{LOBBY_SECRET}")
+	endif()
+
+	string(REPLACE "\\" "\\\\" _lobby_server_url_esc "${_lobby_server_url}")
+	string(REPLACE "\"" "\\\"" _lobby_server_url_esc "${_lobby_server_url_esc}")
+	string(REPLACE "\\" "\\\\" _lobby_secret_esc "${_lobby_secret}")
+	string(REPLACE "\"" "\\\"" _lobby_secret_esc "${_lobby_secret_esc}")
+
+	set(_lobby_cfg_header "${CMAKE_CURRENT_BINARY_DIR}/LobbyBuildConfig.h")
+	set(_lobby_cfg_content "#pragma once\n#define LOBBY_SERVER_URL \"${_lobby_server_url_esc}\"\n#define LOBBY_SECRET \"${_lobby_secret_esc}\"\n#define LOBBY_CLIENT_VERSION \"${LOBBY_CLIENT_VERSION}\"\n")
+	set(_lobby_cfg_write TRUE)
+	if(EXISTS "${_lobby_cfg_header}")
+		file(READ "${_lobby_cfg_header}" _lobby_cfg_existing)
+		if("${_lobby_cfg_existing}" STREQUAL "${_lobby_cfg_content}")
+			set(_lobby_cfg_write FALSE)
+		endif()
+	endif()
+	if(_lobby_cfg_write)
+		file(WRITE "${_lobby_cfg_header}" "${_lobby_cfg_content}")
+	endif()
+
+	set(_lobby_res_dir "${CMAKE_CURRENT_BINARY_DIR}/lobby_res")
+	set(_lobby_qrc "${_lobby_res_dir}/lobby.qrc")
+	file(MAKE_DIRECTORY "${_lobby_res_dir}/backupram")
+	if(EXISTS "${LOBBY_SUBMODULE_DIR}/backupram/gundzaft2.backupram")
+		configure_file(
+			"${LOBBY_SUBMODULE_DIR}/backupram/gundzaft2.backupram"
+			"${_lobby_res_dir}/backupram/gundzaft2.backupram"
+			COPYONLY
+		)
+		file(WRITE "${_lobby_qrc}" "<RCC>\n    <qresource prefix=\"/lobby\">\n        <file>backupram/gundzaft2.backupram</file>\n    </qresource>\n</RCC>\n")
+	else()
+		file(WRITE "${_lobby_qrc}" "<RCC/>\n")
+	endif()
+
+	list(APPEND QT_SOURCES
+		Lobby/LobbyP2PProber.cpp
+		Lobby/LobbyP2PProber.h
+		Lobby/LobbyRomUtils.cpp
+		Lobby/LobbyRomUtils.h
+		Lobby/LobbySocketClient.cpp
+		Lobby/LobbySocketClient.h
+		Lobby/LobbyWidget.cpp
+		Lobby/LobbyWidget.h
+	)
+	list(APPEND QT_MOC_HEADERS
+		Lobby/LobbyP2PProber.h
+		Lobby/LobbySocketClient.h
+		Lobby/LobbyWidget.h
+	)
+	list(APPEND QT_RESOURCES ${_lobby_qrc})
+	list(APPEND QT_COMPONENTS Network)
+	list(APPEND UI_QT_DEFINITIONS_LIST HAS_EMBEDDED_LOBBY=1)
+	message("Building with embedded GSD Lobby.")
+endif()
+
 find_package(Qt6 COMPONENTS ${QT_COMPONENTS})
 if(NOT Qt6_FOUND)
 	if(TARGET_PLATFORM_UNIX)
@@ -262,6 +407,9 @@ if(NOT Qt6_FOUND)
 endif()
 
 list(APPEND UI_QT_PROJECT_LIBS Qt::Widgets Qt::Core)
+if(ENABLE_EMBEDDED_LOBBY)
+	list(APPEND UI_QT_PROJECT_LIBS Qt::Network)
+endif()
 if(TARGET_PLATFORM_UNIX AND Qt5_FOUND)
 	list(APPEND UI_QT_PROJECT_LIBS Qt::X11Extras)
 endif()
@@ -315,13 +463,15 @@ if(TARGET_PLATFORM_MACOS)
 	SET_SOURCE_FILES_PROPERTIES(${ARCADE_DEFS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/arcadedefs")
 	list(APPEND UI_QT_PROJECT_LIBS "-framework IOKit -framework CoreFoundation")
 elseif(TARGET_PLATFORM_WIN32)
-	set(QT_SOURCES
-		${QT_SOURCES}
-		win32/InputProviderDirectInput.cpp
-		win32/InputProviderDirectInput.h
-		win32/InputProviderXInput.cpp
-		win32/InputProviderXInput.h
-	)
+	if(NOT USE_SDL3)
+		set(QT_SOURCES
+			${QT_SOURCES}
+			win32/InputProviderDirectInput.cpp
+			win32/InputProviderDirectInput.h
+			win32/InputProviderXInput.cpp
+			win32/InputProviderXInput.h
+		)
+	endif()
 	add_executable(Play WIN32 ${QT_SOURCES} ${QT_MOC_SRCS} ${QT_RES_SOURCES} ${QT_UI_HEADERS})
 elseif(TARGET_PLATFORM_UNIX)
 	add_executable(Play ${QT_SOURCES} ${QT_MOC_SRCS} ${QT_RES_SOURCES} ${QT_UI_HEADERS})
@@ -380,4 +530,21 @@ if(TARGET_PLATFORM_WIN32)
 									 --no-compiler-runtime
 									 "$<TARGET_FILE:Play>"
 	)
+	if(MSVC)
+		set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+		include(InstallRequiredSystemLibraries)
+		set(_GSD_CRT_DLLS)
+		foreach(_rt_lib ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+			get_filename_component(_rt_name "${_rt_lib}" NAME)
+			string(TOLOWER "${_rt_name}" _rt_lower)
+			if(_rt_lower MATCHES "^(msvcp140(_1)?|vcruntime140(_1)?)\\.dll$")
+				list(APPEND _GSD_CRT_DLLS "${_rt_lib}")
+			endif()
+		endforeach()
+		if(_GSD_CRT_DLLS)
+			add_custom_command(TARGET Play POST_BUILD
+				COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_GSD_CRT_DLLS} "$<TARGET_FILE_DIR:Play>"
+			)
+		endif()
+	endif()
 endif()

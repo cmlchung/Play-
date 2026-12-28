@@ -26,6 +26,11 @@ public:
 	~ControllerConfigDialog();
 
 	static void AutoConfigureKeyboard(uint32 padIndex, CInputBindingManager*);
+#ifdef HAS_SDL3
+	static void AutoConfigureGamepadGsd(uint32 padIndex, CInputBindingManager*, uint32 deviceSlot = 0);
+	static void AutoConfigureGamepadPs2(uint32 padIndex, CInputBindingManager*, uint32 deviceSlot = 0);
+	void HandleGamepadConnectionChange(bool hasGamepad, const std::string& gamepadName = {});
+#endif
 
 private slots:
 	void bindingsViewDoubleClicked(const QModelIndex& index);
@@ -34,6 +39,7 @@ private slots:
 
 	void on_buttonBox_clicked(QAbstractButton* button);
 	void on_ConfigAllButton_clicked();
+	void on_autoMapButton_clicked();
 
 	void on_comboBox_currentIndexChanged(int index);
 	void on_addProfileButton_clicked();
@@ -52,10 +58,14 @@ private:
 	void PrepareProfiles();
 	int OpenBindConfigDialog(uint32 padIndex, uint32 buttonIndex);
 	void UpdateAnalogSensitivityValueLabel(uint32 padIndex);
+	void RefreshHapticDevices();
+	void RefreshPadBindingsUi(uint32 padIndex);
 
 	Ui::ControllerConfigDialog* ui;
 	CInputBindingManager* m_inputManager = nullptr;
 	CInputProviderQtKey* m_qtKeyInputProvider = nullptr;
 	CInputProviderQtMouse* m_qtMouseInputProvider = nullptr;
 	std::vector<PadUiElements> m_padUiElements;
+	std::vector<DEVICEINFO> m_devices;
+	bool m_hasUnsavedChanges = false;
 };
