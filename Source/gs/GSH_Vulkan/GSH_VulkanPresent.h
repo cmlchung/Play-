@@ -20,6 +20,7 @@ namespace GSH_Vulkan
 		void SetPresentationViewport(const CGSHandler::PRESENTATION_VIEWPORT&);
 		void SetPresentMode(CGSHandler::VULKAN_PRESENT_MODE);
 		void SetPostProcessMode(CGSHandler::POSTPROCESS_MODE);
+		void SetVisualEnhancement(bool);
 		void DoPresent(const CGSHandler::DISPLAY_INFO&);
 
 	private:
@@ -44,10 +45,18 @@ namespace GSH_Vulkan
 		{
 			uint32 postProcessMode : 3;
 			uint32 useLinearFilter : 1;
+			uint32 visualEnhancement : 1;
+		};
+
+		enum BLOOM_PIPELINE_MODE
+		{
+			BLOOM_PIPELINE_EXTRACT = 0,
+			BLOOM_PIPELINE_BLUR = 1,
 		};
 
 		typedef CPipelineCache<PipelineCapsInt> PipelineCache;
 		typedef CPipelineCache<PostProcessCapsInt> PostProcessPipelineCache;
+		typedef CPipelineCache<uint32> BloomPipelineCache;
 		typedef std::unordered_map<uint32, VkDescriptorSet> DescriptorSetCache;
 
 		struct PRESENT_COMMANDBUFFER
@@ -83,6 +92,14 @@ namespace GSH_Vulkan
 			uint32 vpHeight;
 		};
 
+		struct BLOOM_PARAMS
+		{
+			int32 srcWidth;
+			int32 srcHeight;
+			int32 stepXMilli;
+			int32 stepYMilli;
+		};
+
 		struct SWAPCHAIN_SEMAPHORES
 		{
 			VkSemaphore imageAcquireSemaphore = VK_NULL_HANDLE;
@@ -103,7 +120,10 @@ namespace GSH_Vulkan
 		void CreateSamplers();
 		void EnsureResolveResources(uint32, uint32);
 		void DestroyResolveResources();
+		void EnsureBloomResources(uint32, uint32);
+		void DestroyBloomResources();
 		void UpdatePostProcessDescriptorSets();
+		void UpdateBloomDescriptorSets();
 		void CreateVertexBuffer();
 
 		PIPELINE CreateDrawPipeline(const PIPELINE_CAPS&);
@@ -113,6 +133,9 @@ namespace GSH_Vulkan
 		PIPELINE CreatePostProcessPipeline(const POSTPROCESS_CAPS&);
 		Framework::Vulkan::CShaderModule CreatePostProcessVertexShader();
 		Framework::Vulkan::CShaderModule CreatePostProcessFragmentShader(const POSTPROCESS_CAPS&);
+
+		PIPELINE CreateBloomPipeline(uint32);
+		Framework::Vulkan::CShaderModule CreateBloomFragmentShader(uint32);
 
 		static const PRESENT_VERTEX g_vertexBufferContents[4];
 
@@ -129,6 +152,7 @@ namespace GSH_Vulkan
 		std::atomic<int> m_requestedPresentMode = CGSHandler::VULKAN_PRESENT_MODE_MAILBOX;
 		CGSHandler::VULKAN_PRESENT_MODE m_activePresentMode = CGSHandler::VULKAN_PRESENT_MODE_MAILBOX;
 		std::atomic<int> m_postProcessMode = CGSHandler::POSTPROCESS_BILINEAR;
+		std::atomic<bool> m_visualEnhancement = false;
 		CGSHandler::PRESENTATION_VIEWPORT m_presentationViewport;
 		VkRenderPass m_renderPass = VK_NULL_HANDLE;
 		VkRenderPass m_resolveRenderPass = VK_NULL_HANDLE;
@@ -137,15 +161,35 @@ namespace GSH_Vulkan
 		VkFramebuffer m_resolveFramebuffer = VK_NULL_HANDLE;
 		uint32 m_resolveWidth = 0;
 		uint32 m_resolveHeight = 0;
+
+		struct BLOOM_TARGET
+		{
+			Framework::Vulkan::CImage image;
+			VkImageView view = VK_NULL_HANDLE;
+			VkFramebuffer framebuffer = VK_NULL_HANDLE;
+			uint32 width = 0;
+			uint32 height = 0;
+		};
+		BLOOM_TARGET m_bloomHalfA;
+		BLOOM_TARGET m_bloomHalfB;
+		BLOOM_TARGET m_bloomQuarterA;
+		BLOOM_TARGET m_bloomQuarterB;
+
 		VkSampler m_nearestSampler = VK_NULL_HANDLE;
 		VkSampler m_linearSampler = VK_NULL_HANDLE;
 		VkDescriptorSetLayout m_postProcessDescSetLayout = VK_NULL_HANDLE;
 		VkDescriptorSet m_postProcessDescSetNearest = VK_NULL_HANDLE;
 		VkDescriptorSet m_postProcessDescSetLinear = VK_NULL_HANDLE;
+		VkDescriptorSetLayout m_bloomDescSetLayout = VK_NULL_HANDLE;
+		VkDescriptorSet m_bloomDescSetFromResolve = VK_NULL_HANDLE;
+		VkDescriptorSet m_bloomDescSetFromHalfA = VK_NULL_HANDLE;
+		VkDescriptorSet m_bloomDescSetFromHalfB = VK_NULL_HANDLE;
+		VkDescriptorSet m_bloomDescSetFromQuarterB = VK_NULL_HANDLE;
 		Framework::Vulkan::CBuffer m_vertexBuffer;
 		PresentCommandBufferArray m_presentCommandBuffers;
 		PipelineCache m_pipelineCache;
 		PostProcessPipelineCache m_postProcessPipelineCache;
+		BloomPipelineCache m_bloomPipelineCache;
 		DescriptorSetCache m_descriptorSetCache;
 	};
 

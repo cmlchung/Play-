@@ -225,6 +225,10 @@ void CGSH_OpenGL::FlipImpl(const DISPLAY_INFO& dispInfo)
 		{
 			glUniform1i(m_presentPostProcessModeUniform, m_postProcessMode);
 		}
+		if(m_presentVisualEnhancementUniform != -1)
+		{
+			glUniform1i(m_presentVisualEnhancementUniform, m_visualEnhancement ? 1 : 0);
+		}
 		if(m_presentTexSizeUniform != -1)
 		{
 			glUniform2f(m_presentTexSizeUniform,
@@ -302,6 +306,7 @@ void CGSH_OpenGL::LoadPreferences()
 	m_fbScaleDen = scale.den;
 	m_forceBilinearTextures = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSH_OPENGL_FORCEBILINEARTEXTURES);
 	m_postProcessMode = CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE);
+	m_visualEnhancement = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT);
 }
 
 void CGSH_OpenGL::InitializeRC()
@@ -319,6 +324,7 @@ void CGSH_OpenGL::InitializeRC()
 	m_presentTextureUniform = glGetUniformLocation(*m_presentProgram, "g_texture");
 	m_presentTexCoordScaleUniform = glGetUniformLocation(*m_presentProgram, "g_texCoordScale");
 	m_presentPostProcessModeUniform = glGetUniformLocation(*m_presentProgram, "g_postProcessMode");
+	m_presentVisualEnhancementUniform = glGetUniformLocation(*m_presentProgram, "g_visualEnhancement");
 	m_presentTexSizeUniform = glGetUniformLocation(*m_presentProgram, "g_texSize");
 	m_presentVpSizeUniform = glGetUniformLocation(*m_presentProgram, "g_vpSize");
 	m_presentUvMaxUniform = glGetUniformLocation(*m_presentProgram, "g_uvMax");

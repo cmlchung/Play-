@@ -131,6 +131,7 @@ void CGSHandler::RegisterPreferences()
 	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_CGSHANDLER_WIDESCREEN, true);
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE, CGSHandler::VULKAN_PRESENT_MODE_MAILBOX);
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE, CGSHandler::POSTPROCESS_BILINEAR);
+	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT, false);
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_CGSHANDLER_RESOLUTION_FACTOR, 1);
 }
 

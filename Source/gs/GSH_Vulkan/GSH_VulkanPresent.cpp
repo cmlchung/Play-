@@ -15,6 +15,9 @@ using namespace GSH_Vulkan;
 #define DESCRIPTOR_LOCATION_BUFFER_MEMORY 0
 #define DESCRIPTOR_LOCATION_IMAGE_SWIZZLETABLE 2
 #define DESCRIPTOR_LOCATION_TEXTURE_RESOLVED 0
+#define DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF 1
+#define DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER 2
+#define DESCRIPTOR_LOCATION_BLOOM_SRC 0
 
 //Module responsible for presenting frame buffer to surface
 
@@ -33,12 +36,16 @@ CPresent::CPresent(const ContextPtr& context)
     : m_context(context)
     , m_pipelineCache(context->device)
     , m_postProcessPipelineCache(context->device)
+    , m_bloomPipelineCache(context->device)
 {
 	m_requestedPresentMode.store(
 	    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE),
 	    std::memory_order_relaxed);
 	m_postProcessMode.store(
 	    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE),
+	    std::memory_order_relaxed);
+	m_visualEnhancement.store(
+	    CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT),
 	    std::memory_order_relaxed);
 	CreateRenderPass();
 	CreateResolveRenderPass();
@@ -51,6 +58,7 @@ CPresent::CPresent(const ContextPtr& context)
 CPresent::~CPresent()
 {
 	DestroySwapChain();
+	DestroyBloomResources();
 	DestroyResolveResources();
 	for(const auto& presentCommandBuffer : m_presentCommandBuffers)
 	{
@@ -63,6 +71,10 @@ CPresent::~CPresent()
 	if(m_linearSampler != VK_NULL_HANDLE)
 	{
 		m_context->device.vkDestroySampler(m_context->device, m_linearSampler, nullptr);
+	}
+	if(m_bloomDescSetLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_bloomDescSetLayout, nullptr);
 	}
 	if(m_postProcessDescSetLayout != VK_NULL_HANDLE)
 	{
@@ -95,6 +107,11 @@ void CPresent::SetPresentMode(CGSHandler::VULKAN_PRESENT_MODE presentMode)
 void CPresent::SetPostProcessMode(CGSHandler::POSTPROCESS_MODE postProcessMode)
 {
 	m_postProcessMode.store(static_cast<int>(postProcessMode), std::memory_order_relaxed);
+}
+
+void CPresent::SetVisualEnhancement(bool enabled)
+{
+	m_visualEnhancement.store(enabled, std::memory_order_relaxed);
 }
 
 void CPresent::SetPresentationViewport(const CGSHandler::PRESENTATION_VIEWPORT& presentationViewport)
@@ -165,7 +182,12 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 	const uint32 scaleDen = m_context->resolutionScaleDen;
 	const uint32 hrDispWidth = std::max<uint32>(1, (dispInfo.width * scaleNum) / scaleDen);
 	const uint32 hrDispHeight = std::max<uint32>(1, (dispInfo.height * scaleNum) / scaleDen);
+	const bool visualEnhancement = m_visualEnhancement.load(std::memory_order_relaxed);
 	EnsureResolveResources(hrDispWidth, hrDispHeight);
+	if(visualEnhancement)
+	{
+		EnsureBloomResources(hrDispWidth, hrDispHeight);
+	}
 
 	auto swapChainImage = m_swapChainImages[imageIndex];
 	auto framebuffer = m_swapChainFramebuffers[imageIndex];
@@ -275,6 +297,83 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		m_context->device.vkCmdEndRenderPass(commandBuffer);
 	}
 
+	// Pass 1b: Optional Modern Arcade Bloom pyramid (half-res tight/mid glow + quarter-res wide halo)
+	if(visualEnhancement)
+	{
+		auto runBloomPass = [&](BLOOM_TARGET& dst, VkDescriptorSet srcDescSet, uint32 pipelineMode,
+		                        int32 srcW, int32 srcH, int32 stepXMilli, int32 stepYMilli) {
+			{
+				auto barrier = Framework::Vulkan::ImageMemoryBarrier();
+				barrier.image = dst.image;
+				barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+				barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+				barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+				m_context->device.vkCmdPipelineBarrier(commandBuffer,
+				                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				                                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+			}
+
+			auto rpBegin = Framework::Vulkan::RenderPassBeginInfo();
+			rpBegin.renderPass = m_resolveRenderPass;
+			rpBegin.renderArea.extent = {dst.width, dst.height};
+			rpBegin.clearValueCount = 1;
+			rpBegin.pClearValues = &clearValue;
+			rpBegin.framebuffer = dst.framebuffer;
+			m_context->device.vkCmdBeginRenderPass(commandBuffer, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+			VkViewport vp = {};
+			vp.width = static_cast<float>(dst.width);
+			vp.height = static_cast<float>(dst.height);
+			vp.maxDepth = 1.0f;
+			m_context->device.vkCmdSetViewport(commandBuffer, 0, 1, &vp);
+
+			VkRect2D sc = {};
+			sc.extent = {dst.width, dst.height};
+			m_context->device.vkCmdSetScissor(commandBuffer, 0, 1, &sc);
+
+			auto bloomPipe = m_bloomPipelineCache.TryGetPipeline(pipelineMode);
+			if(!bloomPipe)
+			{
+				bloomPipe = m_bloomPipelineCache.RegisterPipeline(pipelineMode, CreateBloomPipeline(pipelineMode));
+			}
+
+			BLOOM_PARAMS bParams = {};
+			bParams.srcWidth = srcW;
+			bParams.srcHeight = srcH;
+			bParams.stepXMilli = stepXMilli;
+			bParams.stepYMilli = stepYMilli;
+
+			m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bloomPipe->pipelineLayout,
+			                                          0, 1, &srcDescSet, 0, nullptr);
+			m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bloomPipe->pipeline);
+			m_context->device.vkCmdPushConstants(commandBuffer, bloomPipe->pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+			                                     0, sizeof(BLOOM_PARAMS), &bParams);
+			m_context->device.vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexBufferOffset);
+			m_context->device.vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+			m_context->device.vkCmdEndRenderPass(commandBuffer);
+		};
+
+		// 1. Bright extract + 4-tap downsample into HalfA
+		runBloomPass(m_bloomHalfA, m_bloomDescSetFromResolve, BLOOM_PIPELINE_EXTRACT,
+		             static_cast<int32>(m_resolveWidth), static_cast<int32>(m_resolveHeight), 0, 0);
+		// 2-3. Separable Gaussian blur on Half (tight + mid beam/thruster glow in HalfA)
+		runBloomPass(m_bloomHalfB, m_bloomDescSetFromHalfA, BLOOM_PIPELINE_BLUR,
+		             static_cast<int32>(m_bloomHalfA.width), static_cast<int32>(m_bloomHalfA.height), 1400, 0);
+		runBloomPass(m_bloomHalfA, m_bloomDescSetFromHalfB, BLOOM_PIPELINE_BLUR,
+		             static_cast<int32>(m_bloomHalfB.width), static_cast<int32>(m_bloomHalfB.height), 0, 1400);
+		// 4-5. Separable Gaussian blur on Quarter (wide atmospheric glow in QuarterA)
+		runBloomPass(m_bloomQuarterB, m_bloomDescSetFromHalfA, BLOOM_PIPELINE_BLUR,
+		             static_cast<int32>(m_bloomQuarterB.width), static_cast<int32>(m_bloomQuarterB.height), 1800, 0);
+		runBloomPass(m_bloomQuarterA, m_bloomDescSetFromQuarterB, BLOOM_PIPELINE_BLUR,
+		             static_cast<int32>(m_bloomQuarterA.width), static_cast<int32>(m_bloomQuarterA.height), 0, 1800);
+	}
+
 	// Pass 2: Hardware-sampled upscale & post-processing onto swapchain image
 	{
 		auto imageMemoryBarrier = Framework::Vulkan::ImageMemoryBarrier();
@@ -321,6 +420,7 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		auto ppCaps = make_convertible<POSTPROCESS_CAPS>(0);
 		ppCaps.postProcessMode = postProcessMode;
 		ppCaps.useLinearFilter = useLinearFilter ? 1 : 0;
+		ppCaps.visualEnhancement = visualEnhancement ? 1 : 0;
 
 		auto ppPipeline = m_postProcessPipelineCache.TryGetPipeline(ppCaps);
 		if(!ppPipeline)
@@ -762,15 +862,23 @@ void CPresent::CreateSamplers()
 	m_nearestSampler = makeSampler(VK_FILTER_NEAREST);
 	m_linearSampler = makeSampler(VK_FILTER_LINEAR);
 
-	VkDescriptorSetLayoutBinding binding = {};
-	binding.binding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
-	binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	binding.descriptorCount = 1;
-	binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	VkDescriptorSetLayoutBinding ppBindings[3] = {};
+	ppBindings[0].binding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
+	ppBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ppBindings[0].descriptorCount = 1;
+	ppBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	ppBindings[1].binding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF;
+	ppBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ppBindings[1].descriptorCount = 1;
+	ppBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	ppBindings[2].binding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER;
+	ppBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ppBindings[2].descriptorCount = 1;
+	ppBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
 	auto setLayoutCreateInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
-	setLayoutCreateInfo.bindingCount = 1;
-	setLayoutCreateInfo.pBindings = &binding;
+	setLayoutCreateInfo.bindingCount = 3;
+	setLayoutCreateInfo.pBindings = ppBindings;
 
 	auto result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &setLayoutCreateInfo, nullptr, &m_postProcessDescSetLayout);
 	CHECKVULKANERROR(result);
@@ -786,6 +894,33 @@ void CPresent::CreateSamplers()
 	CHECKVULKANERROR(result);
 	m_postProcessDescSetNearest = sets[0];
 	m_postProcessDescSetLinear = sets[1];
+
+	VkDescriptorSetLayoutBinding bloomBinding = {};
+	bloomBinding.binding = DESCRIPTOR_LOCATION_BLOOM_SRC;
+	bloomBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bloomBinding.descriptorCount = 1;
+	bloomBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+	auto bloomLayoutInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
+	bloomLayoutInfo.bindingCount = 1;
+	bloomLayoutInfo.pBindings = &bloomBinding;
+
+	result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &bloomLayoutInfo, nullptr, &m_bloomDescSetLayout);
+	CHECKVULKANERROR(result);
+
+	VkDescriptorSetLayout bloomLayouts[4] = {m_bloomDescSetLayout, m_bloomDescSetLayout, m_bloomDescSetLayout, m_bloomDescSetLayout};
+	VkDescriptorSet bloomSets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+	auto bloomAllocInfo = Framework::Vulkan::DescriptorSetAllocateInfo();
+	bloomAllocInfo.descriptorPool = m_context->descriptorPool;
+	bloomAllocInfo.descriptorSetCount = 4;
+	bloomAllocInfo.pSetLayouts = bloomLayouts;
+
+	result = m_context->device.vkAllocateDescriptorSets(m_context->device, &bloomAllocInfo, bloomSets);
+	CHECKVULKANERROR(result);
+	m_bloomDescSetFromResolve = bloomSets[0];
+	m_bloomDescSetFromHalfA = bloomSets[1];
+	m_bloomDescSetFromHalfB = bloomSets[2];
+	m_bloomDescSetFromQuarterB = bloomSets[3];
 }
 
 void CPresent::EnsureResolveResources(uint32 width, uint32 height)
@@ -798,6 +933,7 @@ void CPresent::EnsureResolveResources(uint32 width, uint32 height)
 	if(m_resolveFramebuffer != VK_NULL_HANDLE)
 	{
 		m_context->device.vkQueueWaitIdle(m_context->queue);
+		DestroyBloomResources();
 		DestroyResolveResources();
 	}
 
@@ -842,8 +978,128 @@ void CPresent::DestroyResolveResources()
 	m_resolveHeight = 0;
 }
 
+void CPresent::EnsureBloomResources(uint32 width, uint32 height)
+{
+	const uint32 halfW = std::max<uint32>(1, width / 2);
+	const uint32 halfH = std::max<uint32>(1, height / 2);
+	const uint32 quarterW = std::max<uint32>(1, width / 4);
+	const uint32 quarterH = std::max<uint32>(1, height / 4);
+
+	if((m_bloomHalfA.width == halfW) && (m_bloomHalfA.height == halfH) &&
+	   (m_bloomHalfA.framebuffer != VK_NULL_HANDLE))
+	{
+		return;
+	}
+
+	m_context->device.vkQueueWaitIdle(m_context->queue);
+	DestroyBloomResources();
+
+	auto createTarget = [&](BLOOM_TARGET& t, uint32 w, uint32 h, const char* name) {
+		t.image = Framework::Vulkan::CImage(
+		    m_context->device, m_context->physicalDeviceMemoryProperties,
+		    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		    VK_FORMAT_R8G8B8A8_UNORM, w, h);
+		m_context->annotations.SetImageName(t.image, name);
+		t.view = t.image.CreateImageView();
+
+		auto fbInfo = Framework::Vulkan::FramebufferCreateInfo();
+		fbInfo.renderPass = m_resolveRenderPass;
+		fbInfo.attachmentCount = 1;
+		fbInfo.pAttachments = &t.view;
+		fbInfo.width = w;
+		fbInfo.height = h;
+		fbInfo.layers = 1;
+
+		auto res = m_context->device.vkCreateFramebuffer(m_context->device, &fbInfo, nullptr, &t.framebuffer);
+		CHECKVULKANERROR(res);
+
+		t.width = w;
+		t.height = h;
+	};
+
+	createTarget(m_bloomHalfA, halfW, halfH, "Present Bloom Half A");
+	createTarget(m_bloomHalfB, halfW, halfH, "Present Bloom Half B");
+	createTarget(m_bloomQuarterA, quarterW, quarterH, "Present Bloom Quarter A");
+	createTarget(m_bloomQuarterB, quarterW, quarterH, "Present Bloom Quarter B");
+
+	UpdateBloomDescriptorSets();
+	UpdatePostProcessDescriptorSets();
+}
+
+void CPresent::DestroyBloomResources()
+{
+	auto destroyTarget = [&](BLOOM_TARGET& t) {
+		if(t.framebuffer != VK_NULL_HANDLE)
+		{
+			m_context->device.vkDestroyFramebuffer(m_context->device, t.framebuffer, nullptr);
+			t.framebuffer = VK_NULL_HANDLE;
+		}
+		if(t.view != VK_NULL_HANDLE)
+		{
+			m_context->device.vkDestroyImageView(m_context->device, t.view, nullptr);
+			t.view = VK_NULL_HANDLE;
+		}
+		t.image.Reset();
+		t.width = 0;
+		t.height = 0;
+	};
+
+	destroyTarget(m_bloomHalfA);
+	destroyTarget(m_bloomHalfB);
+	destroyTarget(m_bloomQuarterA);
+	destroyTarget(m_bloomQuarterB);
+}
+
+void CPresent::UpdateBloomDescriptorSets()
+{
+	VkDescriptorImageInfo infos[4] = {};
+	infos[0].sampler = m_linearSampler;
+	infos[0].imageView = m_resolveImageView;
+	infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	infos[1].sampler = m_linearSampler;
+	infos[1].imageView = m_bloomHalfA.view;
+	infos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	infos[2].sampler = m_linearSampler;
+	infos[2].imageView = m_bloomHalfB.view;
+	infos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	infos[3].sampler = m_linearSampler;
+	infos[3].imageView = m_bloomQuarterB.view;
+	infos[3].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkDescriptorSet dstSets[4] = {
+	    m_bloomDescSetFromResolve,
+	    m_bloomDescSetFromHalfA,
+	    m_bloomDescSetFromHalfB,
+	    m_bloomDescSetFromQuarterB,
+	};
+
+	VkWriteDescriptorSet writes[4] = {
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	};
+
+	for(uint32 i = 0; i < 4; i++)
+	{
+		writes[i].dstSet = dstSets[i];
+		writes[i].dstBinding = DESCRIPTOR_LOCATION_BLOOM_SRC;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[i].pImageInfo = &infos[i];
+	}
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, 4, writes, 0, nullptr);
+}
+
 void CPresent::UpdatePostProcessDescriptorSets()
 {
+	VkImageView bloomHalfView = (m_bloomHalfA.view != VK_NULL_HANDLE) ? m_bloomHalfA.view : m_resolveImageView;
+	VkImageView bloomQuarterView = (m_bloomQuarterA.view != VK_NULL_HANDLE) ? m_bloomQuarterA.view : m_resolveImageView;
+
 	VkDescriptorImageInfo nearestInfo = {};
 	nearestInfo.sampler = m_nearestSampler;
 	nearestInfo.imageView = m_resolveImageView;
@@ -854,7 +1110,21 @@ void CPresent::UpdatePostProcessDescriptorSets()
 	linearInfo.imageView = m_resolveImageView;
 	linearInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-	VkWriteDescriptorSet writes[2] = {
+	VkDescriptorImageInfo bloomHalfInfo = {};
+	bloomHalfInfo.sampler = m_linearSampler;
+	bloomHalfInfo.imageView = bloomHalfView;
+	bloomHalfInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkDescriptorImageInfo bloomQuarterInfo = {};
+	bloomQuarterInfo.sampler = m_linearSampler;
+	bloomQuarterInfo.imageView = bloomQuarterView;
+	bloomQuarterInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkWriteDescriptorSet writes[6] = {
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	};
@@ -865,13 +1135,37 @@ void CPresent::UpdatePostProcessDescriptorSets()
 	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[0].pImageInfo = &nearestInfo;
 
-	writes[1].dstSet = m_postProcessDescSetLinear;
-	writes[1].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
+	writes[1].dstSet = m_postProcessDescSetNearest;
+	writes[1].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF;
 	writes[1].descriptorCount = 1;
 	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[1].pImageInfo = &linearInfo;
+	writes[1].pImageInfo = &bloomHalfInfo;
 
-	m_context->device.vkUpdateDescriptorSets(m_context->device, 2, writes, 0, nullptr);
+	writes[2].dstSet = m_postProcessDescSetNearest;
+	writes[2].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER;
+	writes[2].descriptorCount = 1;
+	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[2].pImageInfo = &bloomQuarterInfo;
+
+	writes[3].dstSet = m_postProcessDescSetLinear;
+	writes[3].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
+	writes[3].descriptorCount = 1;
+	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[3].pImageInfo = &linearInfo;
+
+	writes[4].dstSet = m_postProcessDescSetLinear;
+	writes[4].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF;
+	writes[4].descriptorCount = 1;
+	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[4].pImageInfo = &bloomHalfInfo;
+
+	writes[5].dstSet = m_postProcessDescSetLinear;
+	writes[5].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER;
+	writes[5].descriptorCount = 1;
+	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[5].pImageInfo = &bloomQuarterInfo;
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, 6, writes, 0, nullptr);
 }
 
 PIPELINE CPresent::CreateDrawPipeline(const PIPELINE_CAPS& caps)
@@ -1315,38 +1609,12 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 			return minF(maxF(x, lo), hi);
 		};
 
-		switch(caps.postProcessMode)
-		{
-		default:
-		case CGSHandler::POSTPROCESS_NONE:
-		case CGSHandler::POSTPROCESS_BILINEAR:
-		{
-			outputColor = Sample(resolvedTex, inputTexCoord->xy());
-		}
-		break;
+		auto baseColor = CFloat4Lvalue(b.CreateVariableFloat("baseColor"));
+		const bool runGentleCas = (caps.visualEnhancement != 0) && (caps.postProcessMode == CGSHandler::POSTPROCESS_BILINEAR);
 
-		case CGSHandler::POSTPROCESS_SHARP_BILINEAR:
+		if(runGentleCas)
 		{
-			auto zero = NewFloat(b, 0.0f);
-			auto one = NewFloat(b, 1.0f);
-			auto half = NewFloat(b, 0.5f);
-			auto scaleX = maxF(vpSizeF->x() / srcSizeF->x(), one);
-			auto scaleY = maxF(vpSizeF->y() / srcSizeF->y(), one);
-			auto px = clampF((inputTexCoord->x() * srcSizeF->x()) - half, zero, srcSizeF->x() - one);
-			auto py = clampF((inputTexCoord->y() * srcSizeF->y()) - half, zero, srcSizeF->y() - one);
-			auto x0 = ToFloat(ToInt(px));
-			auto y0 = ToFloat(ToInt(py));
-			auto fx = clampF((((px - x0) - half) * scaleX) + half, zero, one);
-			auto fy = clampF((((py - y0) - half) * scaleY) + half, zero, one);
-			auto uSharp = (x0 + half + fx) / srcSizeF->x();
-			auto vSharp = (y0 + half + fy) / srcSizeF->y();
-			outputColor = Sample(resolvedTex, NewFloat2(uSharp, vSharp));
-		}
-		break;
-
-		case CGSHandler::POSTPROCESS_CAS:
-		{
-			// AMD FidelityFX Contrast Adaptive Sharpening (5 hardware-filtered taps)
+			// Gentle AMD FidelityFX CAS (0.30 strength) stacked with Modern Arcade when base mode is Bilinear
 			auto zero = NewFloat(b, 0.0f);
 			auto one = NewFloat(b, 1.0f);
 			auto invX = one / srcSizeF->x();
@@ -1367,7 +1635,7 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 				auto s0 = (amp + NewFloat(b, 0.5f)) * NewFloat(b, 0.5f);
 				auto s1 = (s0 + (amp / s0)) * NewFloat(b, 0.5f);
 				auto ampSqrt = clampF(minF((s1 + (amp / s1)) * NewFloat(b, 0.5f), amp * NewFloat(b, 8.0f)), zero, one);
-				auto weight = ampSqrt * NewFloat(b, -0.17857f);
+				auto weight = ampSqrt * NewFloat(b, -0.140845f);
 				auto num = cc + ((cn + cs + cw + ce) * weight);
 				auto den = one + (NewFloat(b, 4.0f) * weight);
 				return clampF(num / den, zero, one);
@@ -1376,68 +1644,397 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 			auto outR = casChannel(c->x(), n->x(), s->x(), w->x(), e->x());
 			auto outG = casChannel(c->y(), n->y(), s->y(), w->y(), e->y());
 			auto outB = casChannel(c->z(), n->z(), s->z(), w->z(), e->z());
-			outputColor = NewFloat4(outR, outG, outB, one);
+			baseColor = NewFloat4(outR, outG, outB, one);
 		}
-		break;
-
-		case CGSHandler::POSTPROCESS_FXAA:
+		else
 		{
-			// Fast luminance-based edge-directed FXAA (9 hardware-filtered taps)
+			switch(caps.postProcessMode)
+			{
+			default:
+			case CGSHandler::POSTPROCESS_NONE:
+			case CGSHandler::POSTPROCESS_BILINEAR:
+			{
+				baseColor = Sample(resolvedTex, inputTexCoord->xy());
+			}
+			break;
+
+			case CGSHandler::POSTPROCESS_SHARP_BILINEAR:
+			{
+				auto zero = NewFloat(b, 0.0f);
+				auto one = NewFloat(b, 1.0f);
+				auto half = NewFloat(b, 0.5f);
+				auto scaleX = maxF(vpSizeF->x() / srcSizeF->x(), one);
+				auto scaleY = maxF(vpSizeF->y() / srcSizeF->y(), one);
+				auto px = clampF((inputTexCoord->x() * srcSizeF->x()) - half, zero, srcSizeF->x() - one);
+				auto py = clampF((inputTexCoord->y() * srcSizeF->y()) - half, zero, srcSizeF->y() - one);
+				auto x0 = ToFloat(ToInt(px));
+				auto y0 = ToFloat(ToInt(py));
+				auto fx = clampF((((px - x0) - half) * scaleX) + half, zero, one);
+				auto fy = clampF((((py - y0) - half) * scaleY) + half, zero, one);
+				auto uSharp = (x0 + half + fx) / srcSizeF->x();
+				auto vSharp = (y0 + half + fy) / srcSizeF->y();
+				baseColor = Sample(resolvedTex, NewFloat2(uSharp, vSharp));
+			}
+			break;
+
+			case CGSHandler::POSTPROCESS_CAS:
+			{
+				// AMD FidelityFX Contrast Adaptive Sharpening (5 hardware-filtered taps)
+				auto zero = NewFloat(b, 0.0f);
+				auto one = NewFloat(b, 1.0f);
+				auto invX = one / srcSizeF->x();
+				auto invY = one / srcSizeF->y();
+				auto u = inputTexCoord->x();
+				auto v = inputTexCoord->y();
+
+				auto c = Sample(resolvedTex, NewFloat2(u, v));
+				auto n = Sample(resolvedTex, NewFloat2(u, v - invY));
+				auto s = Sample(resolvedTex, NewFloat2(u, v + invY));
+				auto w = Sample(resolvedTex, NewFloat2(u - invX, v));
+				auto e = Sample(resolvedTex, NewFloat2(u + invX, v));
+
+				auto casChannel = [&](CFloatValue cc, CFloatValue cn, CFloatValue cs, CFloatValue cw, CFloatValue ce) -> CFloatRvalue {
+					auto mn = minF(cc, minF(minF(cn, cs), minF(cw, ce)));
+					auto mx = maxF(cc, maxF(maxF(cn, cs), maxF(cw, ce)));
+					auto amp = clampF(minF(mn, one - mx) / maxF(mx, NewFloat(b, 1e-4f)), zero, one);
+					auto s0 = (amp + NewFloat(b, 0.5f)) * NewFloat(b, 0.5f);
+					auto s1 = (s0 + (amp / s0)) * NewFloat(b, 0.5f);
+					auto ampSqrt = clampF(minF((s1 + (amp / s1)) * NewFloat(b, 0.5f), amp * NewFloat(b, 8.0f)), zero, one);
+					auto weight = ampSqrt * NewFloat(b, -0.17857f);
+					auto num = cc + ((cn + cs + cw + ce) * weight);
+					auto den = one + (NewFloat(b, 4.0f) * weight);
+					return clampF(num / den, zero, one);
+				};
+
+				auto outR = casChannel(c->x(), n->x(), s->x(), w->x(), e->x());
+				auto outG = casChannel(c->y(), n->y(), s->y(), w->y(), e->y());
+				auto outB = casChannel(c->z(), n->z(), s->z(), w->z(), e->z());
+				baseColor = NewFloat4(outR, outG, outB, one);
+			}
+			break;
+
+			case CGSHandler::POSTPROCESS_FXAA:
+			{
+				// Fast luminance-based edge-directed FXAA (9 hardware-filtered taps)
+				auto one = NewFloat(b, 1.0f);
+				auto invX = one / srcSizeF->x();
+				auto invY = one / srcSizeF->y();
+				auto u = inputTexCoord->x();
+				auto v = inputTexCoord->y();
+
+				auto rgbM = Sample(resolvedTex, NewFloat2(u, v));
+				auto rgbNW = Sample(resolvedTex, NewFloat2(u - invX, v - invY));
+				auto rgbNE = Sample(resolvedTex, NewFloat2(u + invX, v - invY));
+				auto rgbSW = Sample(resolvedTex, NewFloat2(u - invX, v + invY));
+				auto rgbSE = Sample(resolvedTex, NewFloat2(u + invX, v + invY));
+
+				auto calcLuma = [&](CFloat4Value col) -> CFloatRvalue {
+					return (col->x() * NewFloat(b, 0.299f)) + (col->y() * NewFloat(b, 0.587f)) + (col->z() * NewFloat(b, 0.114f));
+				};
+
+				auto lumaM = calcLuma(rgbM);
+				auto lumaNW = calcLuma(rgbNW);
+				auto lumaNE = calcLuma(rgbNE);
+				auto lumaSW = calcLuma(rgbSW);
+				auto lumaSE = calcLuma(rgbSE);
+
+				auto lumaMin = minF(lumaM, minF(minF(lumaNW, lumaNE), minF(lumaSW, lumaSE)));
+				auto lumaMax = maxF(lumaM, maxF(maxF(lumaNW, lumaNE), maxF(lumaSW, lumaSE)));
+
+				auto dirX0 = (lumaSW + lumaSE) - (lumaNW + lumaNE);
+				auto dirY0 = (lumaNW + lumaSW) - (lumaNE + lumaSE);
+
+				auto dirReduce = maxF((lumaNW + lumaNE + lumaSW + lumaSE) * NewFloat(b, 0.03125f), NewFloat(b, 0.0078125f));
+				auto rcpDirMin = one / (minF(Abs(dirX0), Abs(dirY0)) + dirReduce);
+
+				auto dirX = clampF(dirX0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invX;
+				auto dirY = clampF(dirY0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invY;
+
+				auto t1 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.1666667f)), v + (dirY * NewFloat(b, -0.1666667f))));
+				auto t2 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.1666667f)), v + (dirY * NewFloat(b, 0.1666667f))));
+				auto rgbA = (t1 + t2) * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f);
+
+				auto t3 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.5f)), v + (dirY * NewFloat(b, -0.5f))));
+				auto t4 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.5f)), v + (dirY * NewFloat(b, 0.5f))));
+				auto rgbB = (rgbA * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f)) + ((t3 + t4) * NewFloat4(b, 0.25f, 0.25f, 0.25f, 0.25f));
+
+				auto lumaB = calcLuma(rgbB);
+
+				auto fxaaColor = CFloat4Lvalue(b.CreateVariableFloat("fxaaColor"));
+				fxaaColor = rgbB;
+				BeginIf(b, (lumaB < lumaMin) || (lumaMax < lumaB));
+				{
+					fxaaColor = rgbA;
+				}
+				EndIf(b);
+
+				baseColor = NewFloat4(fxaaColor->xyz(), rgbM->w());
+			}
+			break;
+			}
+		}
+
+		if(caps.visualEnhancement != 0)
+		{
+			// Modern Arcade enhancement: CRT gamma + contrast curve + saturation-aware vibrance + dual-tier bloom
+			auto bloomHalfTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF));
+			auto bloomQuarterTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER));
+
+			auto zero = NewFloat(b, 0.0f);
 			auto one = NewFloat(b, 1.0f);
-			auto invX = one / srcSizeF->x();
-			auto invY = one / srcSizeF->y();
-			auto u = inputTexCoord->x();
-			auto v = inputTexCoord->y();
+			auto pivot = NewFloat(b, 0.45f);
+			auto contrast = NewFloat(b, 1.08f);
 
-			auto rgbM = Sample(resolvedTex, NewFloat2(u, v));
-			auto rgbNW = Sample(resolvedTex, NewFloat2(u - invX, v - invY));
-			auto rgbNE = Sample(resolvedTex, NewFloat2(u + invX, v - invY));
-			auto rgbSW = Sample(resolvedTex, NewFloat2(u - invX, v + invY));
-			auto rgbSE = Sample(resolvedTex, NewFloat2(u + invX, v + invY));
-
-			auto calcLuma = [&](CFloat4Value col) -> CFloatRvalue {
-				return (col->x() * NewFloat(b, 0.299f)) + (col->y() * NewFloat(b, 0.587f)) + (col->z() * NewFloat(b, 0.114f));
+			auto toneChannel = [&](CFloatValue c) -> CFloatRvalue {
+				auto cc = clampF(c, zero, one);
+				// Smooth CRT gamma approximation (~pow(c, 1.10))
+				auto g = cc * (NewFloat(b, 0.88f) + (NewFloat(b, 0.12f) * cc));
+				return clampF(((g - pivot) * contrast) + pivot, zero, one);
 			};
 
-			auto lumaM = calcLuma(rgbM);
-			auto lumaNW = calcLuma(rgbNW);
-			auto lumaNE = calcLuma(rgbNE);
-			auto lumaSW = calcLuma(rgbSW);
-			auto lumaSE = calcLuma(rgbSE);
+			auto r = toneChannel(baseColor->x());
+			auto g = toneChannel(baseColor->y());
+			auto bl = toneChannel(baseColor->z());
 
-			auto lumaMin = minF(lumaM, minF(minF(lumaNW, lumaNE), minF(lumaSW, lumaSE)));
-			auto lumaMax = maxF(lumaM, maxF(maxF(lumaNW, lumaNE), maxF(lumaSW, lumaSE)));
+			auto luma = (r * NewFloat(b, 0.2126f)) + (g * NewFloat(b, 0.7152f)) + (bl * NewFloat(b, 0.0722f));
+			auto maxC = maxF(r, maxF(g, bl));
+			auto minC = minF(r, minF(g, bl));
+			auto sat = clampF(maxC - minC, zero, one);
+			auto vibScale = one + (NewFloat(b, 0.24f) * (one - sat));
 
-			auto dirX0 = (lumaSW + lumaSE) - (lumaNW + lumaNE);
-			auto dirY0 = (lumaNW + lumaSW) - (lumaNE + lumaSE);
+			auto vr = clampF(luma + ((r - luma) * vibScale), zero, one);
+			auto vg = clampF(luma + ((g - luma) * vibScale), zero, one);
+			auto vb = clampF(luma + ((bl - luma) * vibScale), zero, one);
 
-			auto dirReduce = maxF((lumaNW + lumaNE + lumaSW + lumaSE) * NewFloat(b, 0.03125f), NewFloat(b, 0.0078125f));
-			auto rcpDirMin = one / (minF(Abs(dirX0), Abs(dirY0)) + dirReduce);
+			auto bHalf = Sample(bloomHalfTex, inputTexCoord->xy());
+			auto bQuarter = Sample(bloomQuarterTex, inputTexCoord->xy());
+			auto bloomW = NewFloat(b, 0.58f);
+			auto halfW = NewFloat(b, 0.55f);
+			auto quarterW = NewFloat(b, 0.65f);
 
-			auto dirX = clampF(dirX0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invX;
-			auto dirY = clampF(dirY0 * rcpDirMin, NewFloat(b, -8.0f), NewFloat(b, 8.0f)) * invY;
+			auto br = clampF(((bHalf->x() * halfW) + (bQuarter->x() * quarterW)) * bloomW, zero, one);
+			auto bg = clampF(((bHalf->y() * halfW) + (bQuarter->y() * quarterW)) * bloomW, zero, one);
+			auto bb = clampF(((bHalf->z() * halfW) + (bQuarter->z() * quarterW)) * bloomW, zero, one);
 
-			auto t1 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.1666667f)), v + (dirY * NewFloat(b, -0.1666667f))));
-			auto t2 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.1666667f)), v + (dirY * NewFloat(b, 0.1666667f))));
-			auto rgbA = (t1 + t2) * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f);
+			// Screen blend preserves vivid emissives without hard clipping
+			auto outR = one - ((one - vr) * (one - br));
+			auto outG = one - ((one - vg) * (one - bg));
+			auto outB = one - ((one - vb) * (one - bb));
 
-			auto t3 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, -0.5f)), v + (dirY * NewFloat(b, -0.5f))));
-			auto t4 = Sample(resolvedTex, NewFloat2(u + (dirX * NewFloat(b, 0.5f)), v + (dirY * NewFloat(b, 0.5f))));
-			auto rgbB = (rgbA * NewFloat4(b, 0.5f, 0.5f, 0.5f, 0.5f)) + ((t3 + t4) * NewFloat4(b, 0.25f, 0.25f, 0.25f, 0.25f));
-
-			auto lumaB = calcLuma(rgbB);
-
-			auto fxaaColor = CFloat4Lvalue(b.CreateVariableFloat("fxaaColor"));
-			fxaaColor = rgbB;
-			BeginIf(b, (lumaB < lumaMin) || (lumaMax < lumaB));
-			{
-				fxaaColor = rgbA;
-			}
-			EndIf(b);
-
-			outputColor = NewFloat4(fxaaColor->xyz(), rgbM->w());
+			outputColor = NewFloat4(outR, outG, outB, one);
 		}
-		break;
+		else
+		{
+			outputColor = baseColor->xyzw();
+		}
+	}
+
+	Framework::CMemStream shaderStream;
+	Nuanceur::CSpirvShaderGenerator::Generate(shaderStream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_FRAGMENT);
+	shaderStream.Seek(0, Framework::STREAM_SEEK_SET);
+	return Framework::Vulkan::CShaderModule(m_context->device, shaderStream);
+}
+
+PIPELINE CPresent::CreateBloomPipeline(uint32 mode)
+{
+	PIPELINE drawPipeline;
+	// m_bloomDescSetLayout is owned by CPresent, keep pipeline.descriptorSetLayout null to avoid double destroy.
+
+	auto vertexShader = CreatePostProcessVertexShader();
+	auto fragmentShader = CreateBloomFragmentShader(mode);
+
+	VkPushConstantRange pushConstantInfo = {};
+	pushConstantInfo.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	pushConstantInfo.offset = 0;
+	pushConstantInfo.size = sizeof(BLOOM_PARAMS);
+
+	auto pipelineLayoutCreateInfo = Framework::Vulkan::PipelineLayoutCreateInfo();
+	pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
+	pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstantInfo;
+	pipelineLayoutCreateInfo.setLayoutCount = 1;
+	pipelineLayoutCreateInfo.pSetLayouts = &m_bloomDescSetLayout;
+
+	auto result = m_context->device.vkCreatePipelineLayout(m_context->device, &pipelineLayoutCreateInfo, nullptr, &drawPipeline.pipelineLayout);
+	CHECKVULKANERROR(result);
+
+	auto inputAssemblyInfo = Framework::Vulkan::PipelineInputAssemblyStateCreateInfo();
+	inputAssemblyInfo.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+	std::vector<VkVertexInputAttributeDescription> vertexAttributes;
+	{
+		VkVertexInputAttributeDescription posAttr = {};
+		posAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		posAttr.offset = offsetof(PRESENT_VERTEX, x);
+		posAttr.location = 0;
+		vertexAttributes.push_back(posAttr);
+
+		VkVertexInputAttributeDescription uvAttr = {};
+		uvAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		uvAttr.offset = offsetof(PRESENT_VERTEX, u);
+		uvAttr.location = 1;
+		vertexAttributes.push_back(uvAttr);
+	}
+
+	VkVertexInputBindingDescription binding = {};
+	binding.stride = sizeof(PRESENT_VERTEX);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	auto vertexInputInfo = Framework::Vulkan::PipelineVertexInputStateCreateInfo();
+	vertexInputInfo.vertexBindingDescriptionCount = 1;
+	vertexInputInfo.pVertexBindingDescriptions = &binding;
+	vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes.size());
+	vertexInputInfo.pVertexAttributeDescriptions = vertexAttributes.data();
+
+	auto rasterStateInfo = Framework::Vulkan::PipelineRasterizationStateCreateInfo();
+	rasterStateInfo.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterStateInfo.cullMode = VK_CULL_MODE_NONE;
+	rasterStateInfo.lineWidth = 1.0f;
+
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = 0xF;
+
+	auto colorBlendStateInfo = Framework::Vulkan::PipelineColorBlendStateCreateInfo();
+	colorBlendStateInfo.attachmentCount = 1;
+	colorBlendStateInfo.pAttachments = &blendAttachment;
+
+	auto viewportStateInfo = Framework::Vulkan::PipelineViewportStateCreateInfo();
+	viewportStateInfo.viewportCount = 1;
+	viewportStateInfo.scissorCount = 1;
+
+	auto depthStencilStateInfo = Framework::Vulkan::PipelineDepthStencilStateCreateInfo();
+
+	auto multisampleStateInfo = Framework::Vulkan::PipelineMultisampleStateCreateInfo();
+	multisampleStateInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	static const VkDynamicState dynamicStates[] = {
+	    VK_DYNAMIC_STATE_VIEWPORT,
+	    VK_DYNAMIC_STATE_SCISSOR,
+	};
+	auto dynamicStateInfo = Framework::Vulkan::PipelineDynamicStateCreateInfo();
+	dynamicStateInfo.pDynamicStates = dynamicStates;
+	dynamicStateInfo.dynamicStateCount = sizeof(dynamicStates) / sizeof(dynamicStates[0]);
+
+	VkPipelineShaderStageCreateInfo shaderStages[2] = {
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	};
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertexShader;
+	shaderStages[0].pName = "main";
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragmentShader;
+	shaderStages[1].pName = "main";
+
+	auto pipelineCreateInfo = Framework::Vulkan::GraphicsPipelineCreateInfo();
+	pipelineCreateInfo.stageCount = 2;
+	pipelineCreateInfo.pStages = shaderStages;
+	pipelineCreateInfo.pInputAssemblyState = &inputAssemblyInfo;
+	pipelineCreateInfo.pVertexInputState = &vertexInputInfo;
+	pipelineCreateInfo.pRasterizationState = &rasterStateInfo;
+	pipelineCreateInfo.pColorBlendState = &colorBlendStateInfo;
+	pipelineCreateInfo.pViewportState = &viewportStateInfo;
+	pipelineCreateInfo.pDepthStencilState = &depthStencilStateInfo;
+	pipelineCreateInfo.pMultisampleState = &multisampleStateInfo;
+	pipelineCreateInfo.pDynamicState = &dynamicStateInfo;
+	pipelineCreateInfo.renderPass = m_resolveRenderPass;
+	pipelineCreateInfo.layout = drawPipeline.pipelineLayout;
+
+	result = m_context->device.vkCreateGraphicsPipelines(m_context->device, VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &drawPipeline.pipeline);
+	CHECKVULKANERROR(result);
+
+	return drawPipeline;
+}
+
+Framework::Vulkan::CShaderModule CPresent::CreateBloomFragmentShader(uint32 mode)
+{
+	using namespace Nuanceur;
+
+	auto b = CShaderBuilder();
+	{
+		auto inputTexCoord = CFloat4Lvalue(b.CreateInput(Nuanceur::SEMANTIC_TEXCOORD));
+		auto outputColor = CFloat4Lvalue(b.CreateOutput(Nuanceur::SEMANTIC_SYSTEM_COLOR));
+		auto srcTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_BLOOM_SRC));
+
+		auto bParams = CInt4Lvalue(b.CreateUniformInt4("bloomParams", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+		auto srcSizeF = ToFloat(bParams->xy());
+		auto stepMilliF = ToFloat(bParams->zw());
+
+		auto minF = [&](CFloatValue a, CFloatValue bv) -> CFloatRvalue {
+			return ((a + bv) - Abs(a - bv)) * NewFloat(b, 0.5f);
+		};
+		auto maxF = [&](CFloatValue a, CFloatValue bv) -> CFloatRvalue {
+			return ((a + bv) + Abs(a - bv)) * NewFloat(b, 0.5f);
+		};
+		auto clampF = [&](CFloatValue x, CFloatValue lo, CFloatValue hi) -> CFloatRvalue {
+			return minF(maxF(x, lo), hi);
+		};
+
+		auto zero = NewFloat(b, 0.0f);
+		auto one = NewFloat(b, 1.0f);
+		auto invX = one / srcSizeF->x();
+		auto invY = one / srcSizeF->y();
+		auto u = inputTexCoord->x();
+		auto v = inputTexCoord->y();
+
+		if(mode == BLOOM_PIPELINE_EXTRACT)
+		{
+			// 4-tap box downsample + soft-knee chromatic bright-pass extract
+			auto ox = invX * NewFloat(b, 0.5f);
+			auto oy = invY * NewFloat(b, 0.5f);
+			auto s0 = Sample(srcTex, NewFloat2(u - ox, v - oy));
+			auto s1 = Sample(srcTex, NewFloat2(u + ox, v - oy));
+			auto s2 = Sample(srcTex, NewFloat2(u - ox, v + oy));
+			auto s3 = Sample(srcTex, NewFloat2(u + ox, v + oy));
+			auto avg = (s0 + s1 + s2 + s3) * NewFloat4(b, 0.25f, 0.25f, 0.25f, 0.25f);
+
+			auto r = avg->x();
+			auto g = avg->y();
+			auto bl = avg->z();
+			auto luma = (r * NewFloat(b, 0.2126f)) + (g * NewFloat(b, 0.7152f)) + (bl * NewFloat(b, 0.0722f));
+			auto maxC = maxF(r, maxF(g, bl));
+			auto minC = minF(r, minF(g, bl));
+			auto chroma = maxC - minC;
+
+			auto energy = (luma * NewFloat(b, 0.45f)) + (maxC * NewFloat(b, 0.55f)) + (chroma * NewFloat(b, 0.18f));
+			auto thresh = NewFloat(b, 0.68f);
+			auto knee = NewFloat(b, 0.16f);
+			auto soft = clampF((energy - thresh) + knee, zero, knee * NewFloat(b, 2.0f));
+			auto softCurve = (soft * soft) / ((knee * NewFloat(b, 4.0f)) + NewFloat(b, 1e-5f));
+			auto contrib = maxF(softCurve, energy - thresh) / maxF(energy, NewFloat(b, 1e-4f));
+
+			auto br = clampF(r * contrib, zero, one);
+			auto bg = clampF(g * contrib, zero, one);
+			auto bb = clampF(bl * contrib, zero, one);
+
+			// Gently boost emissive bloom saturation so pink sabers & blue thrusters keep rich color
+			auto bLuma = (br * NewFloat(b, 0.2126f)) + (bg * NewFloat(b, 0.7152f)) + (bb * NewFloat(b, 0.0722f));
+			auto satBoost = NewFloat(b, 1.35f);
+			auto outR = clampF(bLuma + ((br - bLuma) * satBoost), zero, one);
+			auto outG = clampF(bLuma + ((bg - bLuma) * satBoost), zero, one);
+			auto outB = clampF(bLuma + ((bb - bLuma) * satBoost), zero, one);
+
+			outputColor = NewFloat4(outR, outG, outB, one);
+		}
+		else
+		{
+			// 9-tap separable Gaussian blur using 5 hardware bilinear taps
+			auto stepX = stepMilliF->x() * NewFloat(b, 0.001f) * invX;
+			auto stepY = stepMilliF->y() * NewFloat(b, 0.001f) * invY;
+
+			auto o1 = NewFloat(b, 1.38461538f);
+			auto o2 = NewFloat(b, 3.23076923f);
+			auto w0 = NewFloat4(b, 0.22702703f, 0.22702703f, 0.22702703f, 0.22702703f);
+			auto w1 = NewFloat4(b, 0.31621622f, 0.31621622f, 0.31621622f, 0.31621622f);
+			auto w2 = NewFloat4(b, 0.07027027f, 0.07027027f, 0.07027027f, 0.07027027f);
+
+			auto c0 = Sample(srcTex, NewFloat2(u, v)) * w0;
+			auto c1a = Sample(srcTex, NewFloat2(u + (stepX * o1), v + (stepY * o1)));
+			auto c1b = Sample(srcTex, NewFloat2(u - (stepX * o1), v - (stepY * o1)));
+			auto c2a = Sample(srcTex, NewFloat2(u + (stepX * o2), v + (stepY * o2)));
+			auto c2b = Sample(srcTex, NewFloat2(u - (stepX * o2), v - (stepY * o2)));
+
+			auto sum = c0 + ((c1a + c1b) * w1) + ((c2a + c2b) * w2);
+			outputColor = NewFloat4(sum->xyz(), one);
 		}
 	}
 

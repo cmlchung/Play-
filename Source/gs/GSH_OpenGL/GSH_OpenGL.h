@@ -432,10 +432,12 @@ private:
 	GLint m_presentTextureUniform = -1;
 	GLint m_presentTexCoordScaleUniform = -1;
 	GLint m_presentPostProcessModeUniform = -1;
+	GLint m_presentVisualEnhancementUniform = -1;
 	GLint m_presentTexSizeUniform = -1;
 	GLint m_presentVpSizeUniform = -1;
 	GLint m_presentUvMaxUniform = -1;
 	int m_postProcessMode = CGSHandler::POSTPROCESS_BILINEAR;
+	bool m_visualEnhancement = false;
 
 	Framework::OpenGl::ProgramPtr m_copyToFbProgram;
 	Framework::OpenGl::CTexture m_copyToFbTexture;

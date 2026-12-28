@@ -144,6 +144,7 @@ void SettingsDialog::LoadPreferences()
 	ui->comboBox_gs_selection->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_VIDEO_GS_HANDLER));
 	ui->comboBox_vulkan_present_mode->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE));
 	ui->comboBox_postprocess_mode->setCurrentIndex(CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE));
+	ui->checkBox_visual_enhancement->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT));
 
 	ui->checkBox_enable_audio->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREFERENCE_AUDIO_ENABLEOUTPUT));
 	ui->checkBox_mute_focus_lost->setChecked(CAppConfig::GetInstance().GetPreferenceBoolean(PREF_AUDIO_MUTEWHENFOCUSLOST));
@@ -267,6 +268,11 @@ void SettingsDialog::on_comboBox_vulkan_present_mode_currentIndexChanged(int ind
 void SettingsDialog::on_comboBox_postprocess_mode_currentIndexChanged(int index)
 {
 	CAppConfig::GetInstance().SetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE, index);
+}
+
+void SettingsDialog::on_checkBox_visual_enhancement_clicked(bool checked)
+{
+	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT, checked);
 }
 
 void SettingsDialog::on_button_vulkanDeviceInfo_clicked()

@@ -313,6 +313,10 @@ void CGSH_Vulkan::NotifyPreferencesChangedImpl()
 		const auto postProcessMode = static_cast<POSTPROCESS_MODE>(
 		    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_POSTPROCESS_MODE));
 		m_present->SetPostProcessMode(postProcessMode);
+
+		const bool visualEnhancement =
+		    CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT);
+		m_present->SetVisualEnhancement(visualEnhancement);
 	}
 }
 

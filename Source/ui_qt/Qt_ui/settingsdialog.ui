@@ -422,6 +422,13 @@
         </widget>
        </item>
        <item>
+        <widget class="QCheckBox" name="checkBox_visual_enhancement">
+         <property name="text">
+          <string>Visual Enhancement (Modern Arcade)</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <widget class="QWidget" name="gs_option_widget" native="true">
          <layout class="QGridLayout" name="gridLayout_2">
           <property name="leftMargin">

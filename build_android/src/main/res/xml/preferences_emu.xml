@@ -67,6 +67,13 @@
             android:title="@string/pref_emu_video_force_bilinear_title"
             app:iconSpaceReserved="false" />
 
+        <SwitchPreferenceCompat
+            android:key="renderer.visualenhancement"
+            android:persistent="false"
+            android:summary="@string/pref_emu_video_visual_enhancement_summary"
+            android:title="@string/pref_emu_video_visual_enhancement_title"
+            app:iconSpaceReserved="false" />
+
         <ListPreference
             android:defaultValue="1"
             android:entries="@array/pref_emu_video_presentation_mode_entries"
