@@ -52,6 +52,8 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import io.socket.client.Ack;
 import io.socket.client.IO;
@@ -68,6 +70,10 @@ public class LobbyActivity extends AppCompatActivity
 	private static final String GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest";
 	private static final String GITHUB_RELEASE_DOWNLOAD_PREFIX = "https://github.com/" + GITHUB_REPO + "/releases/download/";
 	private static final long UPDATE_MAX_APK_BYTES = 100L * 1024L * 1024L;
+	private static final String HD_PACK_GITHUB_REPO = "cmlchung/gsd-hd-pack";
+	private static final String HD_PACK_LATEST_RELEASE_API = "https://api.github.com/repos/" + HD_PACK_GITHUB_REPO + "/releases/latest";
+	private static final String HD_PACK_RELEASE_DOWNLOAD_PREFIX = "https://github.com/" + HD_PACK_GITHUB_REPO + "/releases/download/";
+	private static final long HD_PACK_MAX_BYTES = 1024L * 1024L * 1024L;
 	private static final String PREF_LOBBY_NAME = "gsd_lobby_name";
 	private static final String PREF_LOBBY_IP = "gsd_lobby_ip";
 	private static final String PREF_LOBBY_GAME = "gsd_lobby_game";
@@ -89,6 +95,9 @@ public class LobbyActivity extends AppCompatActivity
 	private volatile JSONObject availableUpdate = null;
 	private volatile boolean updateBusy = false;
 	private volatile File pendingInstallApk = null;
+	private final Object texPackLock = new Object();
+	private volatile JSONObject latestTexPack = null;
+	private volatile boolean texPackBusy = false;
 
 	private volatile boolean destroyed = false;
 	private volatile boolean inForeground = false;
@@ -1656,6 +1665,83 @@ public class LobbyActivity extends AppCompatActivity
 		}
 
 		@JavascriptInterface
+		public String getTexturePackStatus()
+		{
+			return buildTexturePackStatusJson().toString();
+		}
+
+		@JavascriptInterface
+		public String setHdTexturesEnabled(String json)
+		{
+			JSONObject res = new JSONObject();
+			try
+			{
+				boolean enabled = false;
+				if(json != null && !json.isEmpty())
+				{
+					enabled = new JSONObject(json).optBoolean("enabled", false);
+				}
+				SettingsManager.setPreferenceBoolean("renderer.hdtextures", enabled);
+				SettingsManager.save();
+				res.put("ok", true);
+				res.put("enabled", enabled);
+			}
+			catch(Exception e)
+			{
+				try
+				{
+					res.put("ok", false);
+					res.put("enabled", SettingsManager.getPreferenceBoolean("renderer.hdtextures"));
+				}
+				catch(Exception ignored)
+				{
+				}
+			}
+			return res.toString();
+		}
+
+		@JavascriptInterface
+		public String removeTexturePack()
+		{
+			JSONObject res = new JSONObject();
+			synchronized(texPackLock)
+			{
+				if(texPackBusy)
+				{
+					try { res.put("ok", false); } catch(Exception ignored) {}
+					return res.toString();
+				}
+			}
+			try
+			{
+				File dir = getTexturesReplacementsDir();
+				if(dir.exists()) deleteRecursive(dir);
+				SettingsManager.setPreferenceBoolean("renderer.hdtextures", false);
+				SettingsManager.save();
+				emitStatusText("HD Texture Pack removed.");
+				res.put("ok", true);
+			}
+			catch(Exception e)
+			{
+				showDialog("Uninstall Failed", e.getMessage() != null ? e.getMessage() : e.toString(), true);
+				try { res.put("ok", false); } catch(Exception ignored) {}
+			}
+			return res.toString();
+		}
+
+		@JavascriptInterface
+		public void checkTexturePackUpdate()
+		{
+			checkTexturePackUpdateAsync();
+		}
+
+		@JavascriptInterface
+		public void downloadTexturePack()
+		{
+			downloadTexturePackAsync();
+		}
+
+		@JavascriptInterface
 		public String listReplays()
 		{
 			JSONObject res = new JSONObject();
@@ -1957,6 +2043,419 @@ public class LobbyActivity extends AppCompatActivity
 	{
 		String base = NativeInterop.getBaseDataPath();
 		return new File(base, "replays");
+	}
+
+	private File getTexturesReplacementsDir()
+	{
+		String base = NativeInterop.getBaseDataPath();
+		return new File(new File(base, "textures"), "replacements");
+	}
+
+	private static void deleteRecursive(File target)
+	{
+		if(target == null || !target.exists()) return;
+		if(target.isDirectory())
+		{
+			File[] children = target.listFiles();
+			if(children != null)
+			{
+				for(File c : children) deleteRecursive(c);
+			}
+		}
+		target.delete();
+	}
+
+	private static void countTextureFiles(File dir, long[] stats)
+	{
+		File[] children = dir.listFiles();
+		if(children == null) return;
+		for(File f : children)
+		{
+			if(f.isDirectory())
+			{
+				countTextureFiles(f, stats);
+			}
+			else if(f.isFile())
+			{
+				String low = f.getName().toLowerCase(java.util.Locale.US);
+				if(low.endsWith(".png") || low.endsWith(".jpg") || low.endsWith(".jpeg"))
+				{
+					stats[0]++;
+					stats[1] += f.length();
+				}
+			}
+		}
+	}
+
+	private JSONObject buildTexturePackStatusJson()
+	{
+		JSONObject obj = new JSONObject();
+		try
+		{
+			File dir = getTexturesReplacementsDir();
+			String installedVer = "";
+			long[] stats = new long[]{0L, 0L};
+			if(dir.isDirectory())
+			{
+				File metaFile = new File(dir, "pack_info.json");
+				if(metaFile.isFile() && metaFile.length() < 65536L)
+				{
+					try(FileInputStream fis = new FileInputStream(metaFile))
+					{
+						byte[] raw = new byte[(int)metaFile.length()];
+						int read = 0;
+						while(read < raw.length)
+						{
+							int n = fis.read(raw, read, raw.length - read);
+							if(n <= 0) break;
+							read += n;
+						}
+						JSONObject meta = new JSONObject(new String(raw, 0, read, StandardCharsets.UTF_8));
+						installedVer = meta.optString("version", "").trim();
+					}
+					catch(Exception ignored)
+					{
+					}
+				}
+				countTextureFiles(dir, stats);
+			}
+			obj.put("ok", true);
+			obj.put("installedVersion", installedVer);
+			obj.put("fileCount", stats[0]);
+			obj.put("totalBytes", stats[1]);
+			obj.put("enabled", SettingsManager.getPreferenceBoolean("renderer.hdtextures"));
+			synchronized(texPackLock)
+			{
+				obj.put("busy", texPackBusy);
+				obj.put("latest", latestTexPack != null ? latestTexPack : JSONObject.NULL);
+			}
+		}
+		catch(Exception ignored)
+		{
+		}
+		return obj;
+	}
+
+	private static boolean isAllowedHdPackUrl(String url)
+	{
+		if(url == null || url.isEmpty()) return false;
+		for(int i = 0; i < url.length(); i++)
+		{
+			char c = url.charAt(i);
+			if(Character.isWhitespace(c) || c < 32) return false;
+		}
+		Uri uri = Uri.parse(url);
+		if(!"https".equalsIgnoreCase(uri.getScheme())) return false;
+		String host = uri.getHost();
+		if(host == null) return false;
+		String lower = host.toLowerCase(java.util.Locale.US);
+		if("github.com".equals(lower))
+		{
+			return url.startsWith(HD_PACK_RELEASE_DOWNLOAD_PREFIX);
+		}
+		return "objects.githubusercontent.com".equals(lower)
+				|| "release-assets.githubusercontent.com".equals(lower);
+	}
+
+	private JSONObject fetchLatestHdPackReleaseSync() throws Exception
+	{
+		HttpURLConnection conn = null;
+		try
+		{
+			conn = (HttpURLConnection)new URL(HD_PACK_LATEST_RELEASE_API).openConnection();
+			conn.setRequestMethod("GET");
+			conn.setConnectTimeout(10000);
+			conn.setReadTimeout(10000);
+			conn.setRequestProperty("Accept", "application/vnd.github+json");
+			conn.setRequestProperty("User-Agent", "GSDLobby-Android/" + BuildConfig.LOBBY_CLIENT_VERSION);
+			int code = conn.getResponseCode();
+			if(code == 404) return null;
+			if(code != 200) throw new RuntimeException("GitHub API HTTP " + code);
+
+			ByteArrayOutputStream baos = new ByteArrayOutputStream();
+			byte[] buf = new byte[8192];
+			int n;
+			int totalRead = 0;
+			try(InputStream in = conn.getInputStream())
+			{
+				while((n = in.read(buf)) > 0)
+				{
+					totalRead += n;
+					if(totalRead > 2 * 1024 * 1024) return null;
+					baos.write(buf, 0, n);
+				}
+			}
+			JSONObject rel = new JSONObject(baos.toString("UTF-8"));
+			if(rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) return null;
+
+			String tag = rel.optString("tag_name", "").trim();
+			String latestVer = (tag.startsWith("v") || tag.startsWith("V")) ? tag.substring(1) : tag;
+			if(parseSemver(latestVer) == null) return null;
+
+			JSONArray assets = rel.optJSONArray("assets");
+			if(assets == null) return null;
+			JSONObject zipAsset = null;
+			for(int i = 0; i < assets.length(); i++)
+			{
+				JSONObject a = assets.optJSONObject(i);
+				if(a != null && a.optString("name", "").toLowerCase(java.util.Locale.US).endsWith(".zip"))
+				{
+					zipAsset = a;
+					break;
+				}
+			}
+			if(zipAsset == null) return null;
+			String dlUrl = zipAsset.optString("browser_download_url", "").trim();
+			if(!dlUrl.startsWith(HD_PACK_RELEASE_DOWNLOAD_PREFIX)) return null;
+			String sha256Hex = parseSha256Digest(zipAsset.optString("digest", ""));
+
+			JSONObject info = new JSONObject();
+			info.put("version", latestVer);
+			info.put("tag", tag);
+			info.put("notes", rel.optString("body", "").trim());
+			info.put("url", dlUrl);
+			info.put("size", zipAsset.optLong("size", 0L));
+			info.put("sha256", sha256Hex);
+			return info;
+		}
+		finally
+		{
+			if(conn != null) conn.disconnect();
+		}
+	}
+
+	private void emitTexturePackStatus(String status, int percent, String message, JSONObject latest, String error)
+	{
+		try
+		{
+			JSONObject payload = new JSONObject();
+			payload.put("status", status);
+			if(percent >= 0) payload.put("percent", percent);
+			if(message != null) payload.put("message", message);
+			if(latest != null) payload.put("latest", latest);
+			if(error != null) payload.put("error", error);
+			emitUi("texture_pack", payload);
+		}
+		catch(Exception ignored)
+		{
+		}
+	}
+
+	private void checkTexturePackUpdateAsync()
+	{
+		updateExecutor.execute(() -> {
+			if(destroyed) return;
+			try
+			{
+				JSONObject info = fetchLatestHdPackReleaseSync();
+				synchronized(texPackLock)
+				{
+					latestTexPack = info;
+				}
+				emitTexturePackStatus("checked", -1, null, info, null);
+			}
+			catch(Exception e)
+			{
+				emitTexturePackStatus("checked", -1, null, null, "Check failed: " + (e.getMessage() != null ? e.getMessage() : e.toString()));
+			}
+		});
+	}
+
+	private static int safeExtractTextureZip(File zipFile, File destDir) throws Exception
+	{
+		if(!destDir.exists() && !destDir.mkdirs())
+		{
+			throw new IllegalStateException("Failed to create texture staging folder.");
+		}
+		String destCanon = destDir.getCanonicalPath() + File.separator;
+		int extracted = 0;
+		byte[] buf = new byte[65536];
+		try(ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile)))
+		{
+			ZipEntry entry;
+			while((entry = zis.getNextEntry()) != null)
+			{
+				String name = entry.getName();
+				if(name == null || name.isEmpty() || name.startsWith("/") || name.startsWith("\\") || name.contains(".."))
+				{
+					throw new IllegalArgumentException("Unsafe zip entry path: " + name);
+				}
+				if(entry.isDirectory()) continue;
+				String lower = name.toLowerCase(java.util.Locale.US);
+				boolean isMeta = lower.equals("pack_info.json") || lower.endsWith("/pack_info.json");
+				boolean isTex = lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg");
+				if(!isMeta && !isTex) continue;
+
+				File outFile = new File(destDir, name).getCanonicalFile();
+				if(!outFile.getPath().startsWith(destCanon))
+				{
+					throw new IllegalArgumentException("Zip path traversal detected: " + name);
+				}
+				File parent = outFile.getParentFile();
+				if(parent != null && !parent.exists()) parent.mkdirs();
+				try(FileOutputStream fos = new FileOutputStream(outFile))
+				{
+					int n;
+					while((n = zis.read(buf)) > 0)
+					{
+						fos.write(buf, 0, n);
+					}
+				}
+				if(isTex) extracted++;
+			}
+		}
+		return extracted;
+	}
+
+	private void downloadTexturePackAsync()
+	{
+		final JSONObject cachedInfo;
+		synchronized(texPackLock)
+		{
+			if(texPackBusy) return;
+			cachedInfo = latestTexPack;
+			texPackBusy = true;
+		}
+		updateExecutor.execute(() -> {
+			HttpURLConnection conn = null;
+			File workDir = new File(getCacheDir(), "hdpack_" + System.currentTimeMillis());
+			File zipFile = new File(workDir, "hd_pack.zip");
+			File stageDir = new File(workDir, "stage");
+			try
+			{
+				workDir.mkdirs();
+				JSONObject info = (cachedInfo != null) ? cachedInfo : fetchLatestHdPackReleaseSync();
+				if(info == null)
+				{
+					throw new IllegalStateException("No HD Texture Pack release found on GitHub yet.");
+				}
+				synchronized(texPackLock)
+				{
+					latestTexPack = info;
+				}
+				String ver = info.optString("version", "latest");
+				String dlUrl = info.optString("url", "");
+				long expectedSize = info.optLong("size", 0L);
+				String expectedSha256 = info.optString("sha256", "");
+
+				emitTexturePackStatus("downloading", 0, "Downloading v" + ver + "...", null, null);
+				String curUrl = dlUrl;
+				int code = 0;
+				for(int hop = 0; hop < 6; hop++)
+				{
+					if(!isAllowedHdPackUrl(curUrl))
+					{
+						throw new RuntimeException("Blocked untrusted HD pack download URL.");
+					}
+					if(conn != null) conn.disconnect();
+					conn = (HttpURLConnection)new URL(curUrl).openConnection();
+					conn.setInstanceFollowRedirects(false);
+					conn.setConnectTimeout(15000);
+					conn.setReadTimeout(30000);
+					conn.setRequestProperty("User-Agent", "GSDLobby-Android/" + BuildConfig.LOBBY_CLIENT_VERSION);
+					code = conn.getResponseCode();
+					if(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+					{
+						String loc = conn.getHeaderField("Location");
+						if(loc == null || loc.trim().isEmpty()) throw new RuntimeException("Invalid redirect during download.");
+						curUrl = new URL(new URL(curUrl), loc.trim()).toString();
+						continue;
+					}
+					break;
+				}
+				if(code != 200) throw new RuntimeException("Download failed (HTTP " + code + ")");
+
+				long contentLen = conn.getContentLengthLong();
+				long total = (contentLen > 0) ? contentLen : expectedSize;
+				if(total > HD_PACK_MAX_BYTES) throw new RuntimeException("HD Texture Pack exceeds maximum allowed size.");
+
+				long downloaded = 0;
+				long lastEmitMs = 0;
+				byte[] buf = new byte[65536];
+				MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+				try(InputStream in = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(zipFile))
+				{
+					int n;
+					while((n = in.read(buf)) > 0)
+					{
+						downloaded += n;
+						if(downloaded > HD_PACK_MAX_BYTES) throw new RuntimeException("HD Texture Pack download exceeded size limit.");
+						sha256.update(buf, 0, n);
+						fos.write(buf, 0, n);
+						long now = System.currentTimeMillis();
+						if(now - lastEmitMs >= 150 || (total > 0 && downloaded >= total))
+						{
+							lastEmitMs = now;
+							int pct = (total > 0) ? (int)(downloaded * 100L / total) : 0;
+							String msg = (total > 0)
+									? String.format(java.util.Locale.US, "Downloading v%s... %d%% (%.1f / %.1f MB)",
+									ver, pct, downloaded / (1024.0 * 1024.0), total / (1024.0 * 1024.0))
+									: String.format(java.util.Locale.US, "Downloading v%s... (%.1f MB)",
+									ver, downloaded / (1024.0 * 1024.0));
+							emitTexturePackStatus("downloading", pct, msg, null, null);
+						}
+					}
+				}
+
+				if(expectedSha256 != null && !expectedSha256.isEmpty())
+				{
+					String actual = bytesToHex(sha256.digest());
+					if(!MessageDigest.isEqual(actual.getBytes(StandardCharsets.US_ASCII), expectedSha256.getBytes(StandardCharsets.US_ASCII)))
+					{
+						throw new RuntimeException("Downloaded HD Texture Pack failed SHA-256 verification.");
+					}
+				}
+
+				emitTexturePackStatus("installing", 100, "Extracting v" + ver + "...", null, null);
+				int count = safeExtractTextureZip(zipFile, stageDir);
+				if(count <= 0) throw new RuntimeException("Archive contained no texture files.");
+
+				File metaFile = new File(stageDir, "pack_info.json");
+				if(!metaFile.isFile())
+				{
+					JSONObject meta = new JSONObject();
+					meta.put("version", ver);
+					meta.put("fileCount", count);
+					try(FileOutputStream fos = new FileOutputStream(metaFile))
+					{
+						fos.write(meta.toString(2).getBytes(StandardCharsets.UTF_8));
+					}
+				}
+
+				File targetDir = getTexturesReplacementsDir();
+				File targetParent = targetDir.getParentFile();
+				if(targetParent != null && !targetParent.exists()) targetParent.mkdirs();
+				if(targetDir.exists()) deleteRecursive(targetDir);
+				if(!stageDir.renameTo(targetDir))
+				{
+					// Fallback copy across filesystems (cacheDir -> externalFilesDir)
+					org.apache.commons.io.FileUtils.copyDirectory(stageDir, targetDir);
+				}
+
+				SettingsManager.setPreferenceBoolean("renderer.hdtextures", true);
+				SettingsManager.save();
+
+				synchronized(texPackLock)
+				{
+					texPackBusy = false;
+				}
+				emitStatusText("Installed HD Texture Pack v" + ver + " (" + count + " textures).");
+				emitTexturePackStatus("installed", 100, "Installed v" + ver + " (" + count + " textures) — HD Textures enabled!", null, null);
+			}
+			catch(Exception e)
+			{
+				synchronized(texPackLock)
+				{
+					texPackBusy = false;
+				}
+				emitTexturePackStatus("error", -1, "Failed: " + (e.getMessage() != null ? e.getMessage() : e.toString()), null, null);
+			}
+			finally
+			{
+				if(conn != null) conn.disconnect();
+				deleteRecursive(workDir);
+			}
+		});
 	}
 
 	private File resolveReplayFile(String fileName) throws Exception
