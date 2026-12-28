@@ -4,6 +4,7 @@
 #include "Log.h"
 #include "MemStream.h"
 #include <algorithm>
+#include <cmath>
 #include "vulkan/StructDefs.h"
 #include "nuanceur/Builder.h"
 #include "nuanceur/generators/SpirvShaderGenerator.h"
@@ -17,7 +18,10 @@ using namespace GSH_Vulkan;
 #define DESCRIPTOR_LOCATION_TEXTURE_RESOLVED 0
 #define DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF 1
 #define DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER 2
+#define DESCRIPTOR_LOCATION_TEXTURE_SSAO 3
 #define DESCRIPTOR_LOCATION_BLOOM_SRC 0
+#define DESCRIPTOR_LOCATION_SSAO_SRC 0
+#define DESCRIPTOR_LOCATION_SSAO_DEPTH 1
 
 //Module responsible for presenting frame buffer to surface
 
@@ -37,6 +41,8 @@ CPresent::CPresent(const ContextPtr& context)
     , m_pipelineCache(context->device)
     , m_postProcessPipelineCache(context->device)
     , m_bloomPipelineCache(context->device)
+    , m_depthPipelineCache(context->device)
+    , m_ssaoPipelineCache(context->device)
 {
 	m_requestedPresentMode.store(
 	    CAppConfig::GetInstance().GetPreferenceInteger(PREF_CGSHANDLER_VULKAN_PRESENT_MODE),
@@ -49,6 +55,7 @@ CPresent::CPresent(const ContextPtr& context)
 	    std::memory_order_relaxed);
 	CreateRenderPass();
 	CreateResolveRenderPass();
+	CreateDepthRenderPass();
 	CreateSamplers();
 	CreateVertexBuffer();
 
@@ -58,6 +65,7 @@ CPresent::CPresent(const ContextPtr& context)
 CPresent::~CPresent()
 {
 	DestroySwapChain();
+	DestroySsaoResources();
 	DestroyBloomResources();
 	DestroyResolveResources();
 	for(const auto& presentCommandBuffer : m_presentCommandBuffers)
@@ -72,6 +80,10 @@ CPresent::~CPresent()
 	{
 		m_context->device.vkDestroySampler(m_context->device, m_linearSampler, nullptr);
 	}
+	if(m_ssaoDescSetLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_ssaoDescSetLayout, nullptr);
+	}
 	if(m_bloomDescSetLayout != VK_NULL_HANDLE)
 	{
 		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_bloomDescSetLayout, nullptr);
@@ -79,6 +91,10 @@ CPresent::~CPresent()
 	if(m_postProcessDescSetLayout != VK_NULL_HANDLE)
 	{
 		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_postProcessDescSetLayout, nullptr);
+	}
+	if(m_depthRenderPass != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyRenderPass(m_context->device, m_depthRenderPass, nullptr);
 	}
 	if(m_resolveRenderPass != VK_NULL_HANDLE)
 	{
@@ -112,6 +128,11 @@ void CPresent::SetPostProcessMode(CGSHandler::POSTPROCESS_MODE postProcessMode)
 void CPresent::SetVisualEnhancement(bool enabled)
 {
 	m_visualEnhancement.store(enabled, std::memory_order_relaxed);
+}
+
+void CPresent::SetDepthInfo(const DEPTH_INFO& depthInfo)
+{
+	m_depthInfo = depthInfo;
 }
 
 void CPresent::SetPresentationViewport(const CGSHandler::PRESENTATION_VIEWPORT& presentationViewport)
@@ -183,10 +204,15 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 	const uint32 hrDispWidth = std::max<uint32>(1, (dispInfo.width * scaleNum) / scaleDen);
 	const uint32 hrDispHeight = std::max<uint32>(1, (dispInfo.height * scaleNum) / scaleDen);
 	const bool visualEnhancement = m_visualEnhancement.load(std::memory_order_relaxed);
+	const bool useSsao = visualEnhancement && m_depthInfo.valid && (dispInfo.width > 0) && (dispInfo.height > 0);
 	EnsureResolveResources(hrDispWidth, hrDispHeight);
 	if(visualEnhancement)
 	{
 		EnsureBloomResources(hrDispWidth, hrDispHeight);
+	}
+	if(useSsao)
+	{
+		EnsureSsaoResources(dispInfo.width, dispInfo.height);
 	}
 
 	auto swapChainImage = m_swapChainImages[imageIndex];
@@ -374,6 +400,134 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		             static_cast<int32>(m_bloomQuarterA.width), static_cast<int32>(m_bloomQuarterA.height), 0, 1800);
 	}
 
+	// Pass 1c-1f: Optional Depth-Buffer SSAO (native PS2 res depth resolve -> 16-tap SSAO -> separable bilateral blur)
+	if(useSsao)
+	{
+		// 1c. Resolve PS2 Z-buffer (plane 0) into linearized R32_SFLOAT depth target
+		{
+			auto barrier = Framework::Vulkan::ImageMemoryBarrier();
+			barrier.image = m_ssaoDepth.image;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+			m_context->device.vkCmdPipelineBarrier(commandBuffer,
+			                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			                                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+			VkClearValue depthClear = {};
+			depthClear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+			auto rpBegin = Framework::Vulkan::RenderPassBeginInfo();
+			rpBegin.renderPass = m_depthRenderPass;
+			rpBegin.renderArea.extent = {m_ssaoDepth.width, m_ssaoDepth.height};
+			rpBegin.clearValueCount = 1;
+			rpBegin.pClearValues = &depthClear;
+			rpBegin.framebuffer = m_ssaoDepth.framebuffer;
+			m_context->device.vkCmdBeginRenderPass(commandBuffer, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+			VkViewport vp = {};
+			vp.width = static_cast<float>(m_ssaoDepth.width);
+			vp.height = static_cast<float>(m_ssaoDepth.height);
+			vp.maxDepth = 1.0f;
+			m_context->device.vkCmdSetViewport(commandBuffer, 0, 1, &vp);
+
+			VkRect2D sc = {};
+			sc.extent = {m_ssaoDepth.width, m_ssaoDepth.height};
+			m_context->device.vkCmdSetScissor(commandBuffer, 0, 1, &sc);
+
+			auto depthPipe = m_depthPipelineCache.TryGetPipeline(m_depthInfo.psm);
+			if(!depthPipe)
+			{
+				depthPipe = m_depthPipelineCache.RegisterPipeline(m_depthInfo.psm, CreateDepthResolvePipeline(m_depthInfo.psm));
+			}
+
+			DEPTH_RESOLVE_PARAMS dParams = {};
+			dParams.bufAddress = m_depthInfo.bufPtr;
+			dParams.bufWidth = m_depthInfo.bufWidth;
+			dParams.dispWidth = m_ssaoDepth.width;
+			dParams.dispHeight = m_ssaoDepth.height;
+
+			auto descSet = PrepareDescriptorSet(depthPipe->descriptorSetLayout, m_depthInfo.psm);
+			m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipe->pipelineLayout,
+			                                          0, 1, &descSet, 0, nullptr);
+			m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, depthPipe->pipeline);
+			m_context->device.vkCmdPushConstants(commandBuffer, depthPipe->pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+			                                     0, sizeof(DEPTH_RESOLVE_PARAMS), &dParams);
+			m_context->device.vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexBufferOffset);
+			m_context->device.vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+			m_context->device.vkCmdEndRenderPass(commandBuffer);
+		}
+
+		auto runSsaoPass = [&](BLOOM_TARGET& dst, VkDescriptorSet descSet, uint32 pipelineMode, int32 stepX, int32 stepY) {
+			auto barrier = Framework::Vulkan::ImageMemoryBarrier();
+			barrier.image = dst.image;
+			barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+			barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+			m_context->device.vkCmdPipelineBarrier(commandBuffer,
+			                                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			                                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			                                       0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+			VkClearValue aoClear = {};
+			aoClear.color = {{1.0f, 1.0f, 1.0f, 1.0f}};
+			auto rpBegin = Framework::Vulkan::RenderPassBeginInfo();
+			rpBegin.renderPass = m_resolveRenderPass;
+			rpBegin.renderArea.extent = {dst.width, dst.height};
+			rpBegin.clearValueCount = 1;
+			rpBegin.pClearValues = &aoClear;
+			rpBegin.framebuffer = dst.framebuffer;
+			m_context->device.vkCmdBeginRenderPass(commandBuffer, &rpBegin, VK_SUBPASS_CONTENTS_INLINE);
+
+			VkViewport vp = {};
+			vp.width = static_cast<float>(dst.width);
+			vp.height = static_cast<float>(dst.height);
+			vp.maxDepth = 1.0f;
+			m_context->device.vkCmdSetViewport(commandBuffer, 0, 1, &vp);
+
+			VkRect2D sc = {};
+			sc.extent = {dst.width, dst.height};
+			m_context->device.vkCmdSetScissor(commandBuffer, 0, 1, &sc);
+
+			auto ssaoPipe = m_ssaoPipelineCache.TryGetPipeline(pipelineMode);
+			if(!ssaoPipe)
+			{
+				ssaoPipe = m_ssaoPipelineCache.RegisterPipeline(pipelineMode, CreateSsaoPipeline(pipelineMode));
+			}
+
+			SSAO_PARAMS sParams = {};
+			sParams.width = static_cast<int32>(dst.width);
+			sParams.height = static_cast<int32>(dst.height);
+			sParams.stepX = stepX;
+			sParams.stepY = stepY;
+
+			m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, ssaoPipe->pipelineLayout,
+			                                          0, 1, &descSet, 0, nullptr);
+			m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, ssaoPipe->pipeline);
+			m_context->device.vkCmdPushConstants(commandBuffer, ssaoPipe->pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+			                                     0, sizeof(SSAO_PARAMS), &sParams);
+			m_context->device.vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &vertexBufferOffset);
+			m_context->device.vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+			m_context->device.vkCmdEndRenderPass(commandBuffer);
+		};
+
+		// 1d. 16-tap view-space horizon SSAO into m_ssaoA
+		runSsaoPass(m_ssaoA, m_ssaoDescSetCompute, SSAO_PIPELINE_COMPUTE, 0, 0);
+		// 1e-1f. Separable 5-tap depth-aware bilateral blur (m_ssaoA -> m_ssaoB -> m_ssaoA)
+		runSsaoPass(m_ssaoB, m_ssaoDescSetBlurH, SSAO_PIPELINE_BLUR, 1, 0);
+		runSsaoPass(m_ssaoA, m_ssaoDescSetBlurV, SSAO_PIPELINE_BLUR, 0, 1);
+	}
+
 	// Pass 2: Hardware-sampled upscale & post-processing onto swapchain image
 	{
 		auto imageMemoryBarrier = Framework::Vulkan::ImageMemoryBarrier();
@@ -440,6 +594,7 @@ void CPresent::UpdateBackbuffer(uint32 imageIndex, const SWAPCHAIN_SEMAPHORES& s
 		ppCaps.useLinearFilter = useLinearFilter ? 1 : 0;
 		ppCaps.visualEnhancement = visualEnhancement ? 1 : 0;
 		ppCaps.ssaaMode = ssaaMode;
+		ppCaps.hasSsao = useSsao ? 1 : 0;
 
 		auto ppPipeline = m_postProcessPipelineCache.TryGetPipeline(ppCaps);
 		if(!ppPipeline)
@@ -860,6 +1015,47 @@ void CPresent::CreateResolveRenderPass()
 	CHECKVULKANERROR(result);
 }
 
+void CPresent::CreateDepthRenderPass()
+{
+	assert(m_depthRenderPass == VK_NULL_HANDLE);
+
+	VkAttachmentDescription colorAttachment = {};
+	colorAttachment.format = VK_FORMAT_R32_SFLOAT;
+	colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	colorAttachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	colorAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkAttachmentReference colorRef = {};
+	colorRef.attachment = 0;
+	colorRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	VkSubpassDescription subpass = {};
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorRef;
+
+	VkSubpassDependency dependency = {};
+	dependency.srcSubpass = 0;
+	dependency.dstSubpass = VK_SUBPASS_EXTERNAL;
+	dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dependency.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	dependency.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+	auto renderPassCreateInfo = Framework::Vulkan::RenderPassCreateInfo();
+	renderPassCreateInfo.attachmentCount = 1;
+	renderPassCreateInfo.pAttachments = &colorAttachment;
+	renderPassCreateInfo.subpassCount = 1;
+	renderPassCreateInfo.pSubpasses = &subpass;
+	renderPassCreateInfo.dependencyCount = 1;
+	renderPassCreateInfo.pDependencies = &dependency;
+
+	auto result = m_context->device.vkCreateRenderPass(m_context->device, &renderPassCreateInfo, nullptr, &m_depthRenderPass);
+	CHECKVULKANERROR(result);
+}
+
 void CPresent::CreateSamplers()
 {
 	auto makeSampler = [&](VkFilter filter) -> VkSampler {
@@ -881,7 +1077,7 @@ void CPresent::CreateSamplers()
 	m_nearestSampler = makeSampler(VK_FILTER_NEAREST);
 	m_linearSampler = makeSampler(VK_FILTER_LINEAR);
 
-	VkDescriptorSetLayoutBinding ppBindings[3] = {};
+	VkDescriptorSetLayoutBinding ppBindings[4] = {};
 	ppBindings[0].binding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
 	ppBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	ppBindings[0].descriptorCount = 1;
@@ -894,9 +1090,13 @@ void CPresent::CreateSamplers()
 	ppBindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	ppBindings[2].descriptorCount = 1;
 	ppBindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	ppBindings[3].binding = DESCRIPTOR_LOCATION_TEXTURE_SSAO;
+	ppBindings[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ppBindings[3].descriptorCount = 1;
+	ppBindings[3].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
 	auto setLayoutCreateInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
-	setLayoutCreateInfo.bindingCount = 3;
+	setLayoutCreateInfo.bindingCount = 4;
 	setLayoutCreateInfo.pBindings = ppBindings;
 
 	auto result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &setLayoutCreateInfo, nullptr, &m_postProcessDescSetLayout);
@@ -940,6 +1140,36 @@ void CPresent::CreateSamplers()
 	m_bloomDescSetFromHalfA = bloomSets[1];
 	m_bloomDescSetFromHalfB = bloomSets[2];
 	m_bloomDescSetFromQuarterB = bloomSets[3];
+
+	VkDescriptorSetLayoutBinding ssaoBindings[2] = {};
+	ssaoBindings[0].binding = DESCRIPTOR_LOCATION_SSAO_SRC;
+	ssaoBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ssaoBindings[0].descriptorCount = 1;
+	ssaoBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	ssaoBindings[1].binding = DESCRIPTOR_LOCATION_SSAO_DEPTH;
+	ssaoBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	ssaoBindings[1].descriptorCount = 1;
+	ssaoBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+	auto ssaoLayoutInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
+	ssaoLayoutInfo.bindingCount = 2;
+	ssaoLayoutInfo.pBindings = ssaoBindings;
+
+	result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &ssaoLayoutInfo, nullptr, &m_ssaoDescSetLayout);
+	CHECKVULKANERROR(result);
+
+	VkDescriptorSetLayout ssaoLayouts[3] = {m_ssaoDescSetLayout, m_ssaoDescSetLayout, m_ssaoDescSetLayout};
+	VkDescriptorSet ssaoSets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+	auto ssaoAllocInfo = Framework::Vulkan::DescriptorSetAllocateInfo();
+	ssaoAllocInfo.descriptorPool = m_context->descriptorPool;
+	ssaoAllocInfo.descriptorSetCount = 3;
+	ssaoAllocInfo.pSetLayouts = ssaoLayouts;
+
+	result = m_context->device.vkAllocateDescriptorSets(m_context->device, &ssaoAllocInfo, ssaoSets);
+	CHECKVULKANERROR(result);
+	m_ssaoDescSetCompute = ssaoSets[0];
+	m_ssaoDescSetBlurH = ssaoSets[1];
+	m_ssaoDescSetBlurV = ssaoSets[2];
 }
 
 void CPresent::EnsureResolveResources(uint32 width, uint32 height)
@@ -952,6 +1182,7 @@ void CPresent::EnsureResolveResources(uint32 width, uint32 height)
 	if(m_resolveFramebuffer != VK_NULL_HANDLE)
 	{
 		m_context->device.vkQueueWaitIdle(m_context->queue);
+		DestroySsaoResources();
 		DestroyBloomResources();
 		DestroyResolveResources();
 	}
@@ -1114,10 +1345,120 @@ void CPresent::UpdateBloomDescriptorSets()
 	m_context->device.vkUpdateDescriptorSets(m_context->device, 4, writes, 0, nullptr);
 }
 
+void CPresent::EnsureSsaoResources(uint32 width, uint32 height)
+{
+	if((m_ssaoDepth.width == width) && (m_ssaoDepth.height == height) &&
+	   (m_ssaoDepth.framebuffer != VK_NULL_HANDLE))
+	{
+		return;
+	}
+
+	m_context->device.vkQueueWaitIdle(m_context->queue);
+	DestroySsaoResources();
+
+	auto createTarget = [&](BLOOM_TARGET& t, VkFormat fmt, VkRenderPass rp, uint32 w, uint32 h, const char* name) {
+		t.image = Framework::Vulkan::CImage(
+		    m_context->device, m_context->physicalDeviceMemoryProperties,
+		    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		    fmt, w, h);
+		m_context->annotations.SetImageName(t.image, name);
+		t.view = t.image.CreateImageView();
+
+		auto fbInfo = Framework::Vulkan::FramebufferCreateInfo();
+		fbInfo.renderPass = rp;
+		fbInfo.attachmentCount = 1;
+		fbInfo.pAttachments = &t.view;
+		fbInfo.width = w;
+		fbInfo.height = h;
+		fbInfo.layers = 1;
+
+		auto res = m_context->device.vkCreateFramebuffer(m_context->device, &fbInfo, nullptr, &t.framebuffer);
+		CHECKVULKANERROR(res);
+
+		t.width = w;
+		t.height = h;
+	};
+
+	createTarget(m_ssaoDepth, VK_FORMAT_R32_SFLOAT, m_depthRenderPass, width, height, "Present SSAO Linear Depth");
+	createTarget(m_ssaoA, VK_FORMAT_R8G8B8A8_UNORM, m_resolveRenderPass, width, height, "Present SSAO A");
+	createTarget(m_ssaoB, VK_FORMAT_R8G8B8A8_UNORM, m_resolveRenderPass, width, height, "Present SSAO B");
+
+	UpdateSsaoDescriptorSets();
+	UpdatePostProcessDescriptorSets();
+}
+
+void CPresent::DestroySsaoResources()
+{
+	auto destroyTarget = [&](BLOOM_TARGET& t) {
+		if(t.framebuffer != VK_NULL_HANDLE)
+		{
+			m_context->device.vkDestroyFramebuffer(m_context->device, t.framebuffer, nullptr);
+			t.framebuffer = VK_NULL_HANDLE;
+		}
+		if(t.view != VK_NULL_HANDLE)
+		{
+			m_context->device.vkDestroyImageView(m_context->device, t.view, nullptr);
+			t.view = VK_NULL_HANDLE;
+		}
+		t.image.Reset();
+		t.width = 0;
+		t.height = 0;
+	};
+
+	destroyTarget(m_ssaoDepth);
+	destroyTarget(m_ssaoA);
+	destroyTarget(m_ssaoB);
+}
+
+void CPresent::UpdateSsaoDescriptorSets()
+{
+	VkDescriptorImageInfo depthInfo = {};
+	depthInfo.sampler = m_nearestSampler;
+	depthInfo.imageView = m_ssaoDepth.view;
+	depthInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkDescriptorImageInfo aoAInfo = {};
+	aoAInfo.sampler = m_nearestSampler;
+	aoAInfo.imageView = m_ssaoA.view;
+	aoAInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkDescriptorImageInfo aoBInfo = {};
+	aoBInfo.sampler = m_nearestSampler;
+	aoBInfo.imageView = m_ssaoB.view;
+	aoBInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkWriteDescriptorSet writes[6] = {
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
+	};
+
+	auto fillWrite = [](VkWriteDescriptorSet& w, VkDescriptorSet set, uint32 binding, const VkDescriptorImageInfo* info) {
+		w.dstSet = set;
+		w.dstBinding = binding;
+		w.descriptorCount = 1;
+		w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		w.pImageInfo = info;
+	};
+
+	fillWrite(writes[0], m_ssaoDescSetCompute, DESCRIPTOR_LOCATION_SSAO_SRC, &depthInfo);
+	fillWrite(writes[1], m_ssaoDescSetCompute, DESCRIPTOR_LOCATION_SSAO_DEPTH, &depthInfo);
+	fillWrite(writes[2], m_ssaoDescSetBlurH, DESCRIPTOR_LOCATION_SSAO_SRC, &aoAInfo);
+	fillWrite(writes[3], m_ssaoDescSetBlurH, DESCRIPTOR_LOCATION_SSAO_DEPTH, &depthInfo);
+	fillWrite(writes[4], m_ssaoDescSetBlurV, DESCRIPTOR_LOCATION_SSAO_SRC, &aoBInfo);
+	fillWrite(writes[5], m_ssaoDescSetBlurV, DESCRIPTOR_LOCATION_SSAO_DEPTH, &depthInfo);
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, 6, writes, 0, nullptr);
+}
+
 void CPresent::UpdatePostProcessDescriptorSets()
 {
 	VkImageView bloomHalfView = (m_bloomHalfA.view != VK_NULL_HANDLE) ? m_bloomHalfA.view : m_resolveImageView;
 	VkImageView bloomQuarterView = (m_bloomQuarterA.view != VK_NULL_HANDLE) ? m_bloomQuarterA.view : m_resolveImageView;
+	VkImageView ssaoView = (m_ssaoA.view != VK_NULL_HANDLE) ? m_ssaoA.view : m_resolveImageView;
 
 	VkDescriptorImageInfo nearestInfo = {};
 	nearestInfo.sampler = m_nearestSampler;
@@ -1139,7 +1480,14 @@ void CPresent::UpdatePostProcessDescriptorSets()
 	bloomQuarterInfo.imageView = bloomQuarterView;
 	bloomQuarterInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-	VkWriteDescriptorSet writes[6] = {
+	VkDescriptorImageInfo ssaoInfo = {};
+	ssaoInfo.sampler = m_linearSampler;
+	ssaoInfo.imageView = ssaoView;
+	ssaoInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkWriteDescriptorSet writes[8] = {
+	    Framework::Vulkan::WriteDescriptorSet(),
+	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
@@ -1166,25 +1514,37 @@ void CPresent::UpdatePostProcessDescriptorSets()
 	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[2].pImageInfo = &bloomQuarterInfo;
 
-	writes[3].dstSet = m_postProcessDescSetLinear;
-	writes[3].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
+	writes[3].dstSet = m_postProcessDescSetNearest;
+	writes[3].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_SSAO;
 	writes[3].descriptorCount = 1;
 	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[3].pImageInfo = &linearInfo;
+	writes[3].pImageInfo = &ssaoInfo;
 
 	writes[4].dstSet = m_postProcessDescSetLinear;
-	writes[4].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF;
+	writes[4].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_RESOLVED;
 	writes[4].descriptorCount = 1;
 	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[4].pImageInfo = &bloomHalfInfo;
+	writes[4].pImageInfo = &linearInfo;
 
 	writes[5].dstSet = m_postProcessDescSetLinear;
-	writes[5].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER;
+	writes[5].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_HALF;
 	writes[5].descriptorCount = 1;
 	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	writes[5].pImageInfo = &bloomQuarterInfo;
+	writes[5].pImageInfo = &bloomHalfInfo;
 
-	m_context->device.vkUpdateDescriptorSets(m_context->device, 6, writes, 0, nullptr);
+	writes[6].dstSet = m_postProcessDescSetLinear;
+	writes[6].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_BLOOM_QUARTER;
+	writes[6].descriptorCount = 1;
+	writes[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[6].pImageInfo = &bloomQuarterInfo;
+
+	writes[7].dstSet = m_postProcessDescSetLinear;
+	writes[7].dstBinding = DESCRIPTOR_LOCATION_TEXTURE_SSAO;
+	writes[7].descriptorCount = 1;
+	writes[7].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	writes[7].pImageInfo = &ssaoInfo;
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, 8, writes, 0, nullptr);
 }
 
 PIPELINE CPresent::CreateDrawPipeline(const PIPELINE_CAPS& caps)
@@ -1876,9 +2236,24 @@ Framework::Vulkan::CShaderModule CPresent::CreatePostProcessFragmentShader(const
 			auto sat = clampF(maxC - minC, zero, one);
 			auto vibScale = one + (NewFloat(b, 0.24f) * (one - sat));
 
-			auto vr = clampF(luma + ((r - luma) * vibScale), zero, one);
-			auto vg = clampF(luma + ((g - luma) * vibScale), zero, one);
-			auto vb = clampF(luma + ((bl - luma) * vibScale), zero, one);
+			auto vr = CFloatLvalue(b.CreateVariableFloat("vr"));
+			auto vg = CFloatLvalue(b.CreateVariableFloat("vg"));
+			auto vb = CFloatLvalue(b.CreateVariableFloat("vb"));
+			vr = clampF(luma + ((r - luma) * vibScale), zero, one);
+			vg = clampF(luma + ((g - luma) * vibScale), zero, one);
+			vb = clampF(luma + ((bl - luma) * vibScale), zero, one);
+
+			if(caps.hasSsao != 0)
+			{
+				auto ssaoTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_TEXTURE_SSAO));
+				auto ao = clampF(Sample(ssaoTex, inputTexCoord->xy())->x(), NewFloat(b, 0.44f), one);
+				// Subtle cool sky-bounce tint inside ambient occlusion shadows
+				auto aoG = NewFloat(b, 0.05f) + (NewFloat(b, 0.95f) * ao);
+				auto aoB = NewFloat(b, 0.10f) + (NewFloat(b, 0.90f) * ao);
+				vr = vr * ao;
+				vg = vg * aoG;
+				vb = vb * aoB;
+			}
 
 			auto bHalf = Sample(bloomHalfTex, inputTexCoord->xy());
 			auto bQuarter = Sample(bloomQuarterTex, inputTexCoord->xy());
@@ -2109,6 +2484,556 @@ Framework::Vulkan::CShaderModule CPresent::CreateBloomFragmentShader(uint32 mode
 
 			auto sum = c0 + ((c1a + c1b) * w1) + ((c2a + c2b) * w2);
 			outputColor = NewFloat4(sum->xyz(), one);
+		}
+	}
+
+	Framework::CMemStream shaderStream;
+	Nuanceur::CSpirvShaderGenerator::Generate(shaderStream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_FRAGMENT);
+	shaderStream.Seek(0, Framework::STREAM_SEEK_SET);
+	return Framework::Vulkan::CShaderModule(m_context->device, shaderStream);
+}
+
+PIPELINE CPresent::CreateDepthResolvePipeline(uint32 depthPsm)
+{
+	PIPELINE drawPipeline;
+
+	auto vertexShader = CreatePostProcessVertexShader();
+	auto fragmentShader = CreateDepthResolveFragmentShader(depthPsm);
+
+	auto result = VK_SUCCESS;
+
+	{
+		VkDescriptorSetLayoutBinding bindings[2] = {};
+		bindings[0].binding = DESCRIPTOR_LOCATION_BUFFER_MEMORY;
+		bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		bindings[0].descriptorCount = 1;
+		bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		bindings[1].binding = DESCRIPTOR_LOCATION_IMAGE_SWIZZLETABLE;
+		bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		bindings[1].descriptorCount = 1;
+		bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+		auto setLayoutCreateInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
+		setLayoutCreateInfo.bindingCount = 2;
+		setLayoutCreateInfo.pBindings = bindings;
+
+		result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &setLayoutCreateInfo, nullptr, &drawPipeline.descriptorSetLayout);
+		CHECKVULKANERROR(result);
+	}
+
+	VkPushConstantRange pushConstantInfo = {};
+	pushConstantInfo.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	pushConstantInfo.offset = 0;
+	pushConstantInfo.size = sizeof(DEPTH_RESOLVE_PARAMS);
+
+	auto pipelineLayoutCreateInfo = Framework::Vulkan::PipelineLayoutCreateInfo();
+	pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
+	pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstantInfo;
+	pipelineLayoutCreateInfo.setLayoutCount = 1;
+	pipelineLayoutCreateInfo.pSetLayouts = &drawPipeline.descriptorSetLayout;
+
+	result = m_context->device.vkCreatePipelineLayout(m_context->device, &pipelineLayoutCreateInfo, nullptr, &drawPipeline.pipelineLayout);
+	CHECKVULKANERROR(result);
+
+	auto inputAssemblyInfo = Framework::Vulkan::PipelineInputAssemblyStateCreateInfo();
+	inputAssemblyInfo.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+	std::vector<VkVertexInputAttributeDescription> vertexAttributes;
+	{
+		VkVertexInputAttributeDescription posAttr = {};
+		posAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		posAttr.offset = offsetof(PRESENT_VERTEX, x);
+		posAttr.location = 0;
+		vertexAttributes.push_back(posAttr);
+
+		VkVertexInputAttributeDescription uvAttr = {};
+		uvAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		uvAttr.offset = offsetof(PRESENT_VERTEX, u);
+		uvAttr.location = 1;
+		vertexAttributes.push_back(uvAttr);
+	}
+
+	VkVertexInputBindingDescription binding = {};
+	binding.stride = sizeof(PRESENT_VERTEX);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	auto vertexInputInfo = Framework::Vulkan::PipelineVertexInputStateCreateInfo();
+	vertexInputInfo.vertexBindingDescriptionCount = 1;
+	vertexInputInfo.pVertexBindingDescriptions = &binding;
+	vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes.size());
+	vertexInputInfo.pVertexAttributeDescriptions = vertexAttributes.data();
+
+	auto rasterStateInfo = Framework::Vulkan::PipelineRasterizationStateCreateInfo();
+	rasterStateInfo.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterStateInfo.cullMode = VK_CULL_MODE_NONE;
+	rasterStateInfo.lineWidth = 1.0f;
+
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = 0xF;
+
+	auto colorBlendStateInfo = Framework::Vulkan::PipelineColorBlendStateCreateInfo();
+	colorBlendStateInfo.attachmentCount = 1;
+	colorBlendStateInfo.pAttachments = &blendAttachment;
+
+	auto viewportStateInfo = Framework::Vulkan::PipelineViewportStateCreateInfo();
+	viewportStateInfo.viewportCount = 1;
+	viewportStateInfo.scissorCount = 1;
+
+	auto depthStencilStateInfo = Framework::Vulkan::PipelineDepthStencilStateCreateInfo();
+
+	auto multisampleStateInfo = Framework::Vulkan::PipelineMultisampleStateCreateInfo();
+	multisampleStateInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	static const VkDynamicState dynamicStates[] = {
+	    VK_DYNAMIC_STATE_VIEWPORT,
+	    VK_DYNAMIC_STATE_SCISSOR,
+	};
+	auto dynamicStateInfo = Framework::Vulkan::PipelineDynamicStateCreateInfo();
+	dynamicStateInfo.pDynamicStates = dynamicStates;
+	dynamicStateInfo.dynamicStateCount = sizeof(dynamicStates) / sizeof(dynamicStates[0]);
+
+	VkPipelineShaderStageCreateInfo shaderStages[2] = {
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	};
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertexShader;
+	shaderStages[0].pName = "main";
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragmentShader;
+	shaderStages[1].pName = "main";
+
+	auto pipelineCreateInfo = Framework::Vulkan::GraphicsPipelineCreateInfo();
+	pipelineCreateInfo.stageCount = 2;
+	pipelineCreateInfo.pStages = shaderStages;
+	pipelineCreateInfo.pInputAssemblyState = &inputAssemblyInfo;
+	pipelineCreateInfo.pVertexInputState = &vertexInputInfo;
+	pipelineCreateInfo.pRasterizationState = &rasterStateInfo;
+	pipelineCreateInfo.pColorBlendState = &colorBlendStateInfo;
+	pipelineCreateInfo.pViewportState = &viewportStateInfo;
+	pipelineCreateInfo.pDepthStencilState = &depthStencilStateInfo;
+	pipelineCreateInfo.pMultisampleState = &multisampleStateInfo;
+	pipelineCreateInfo.pDynamicState = &dynamicStateInfo;
+	pipelineCreateInfo.renderPass = m_depthRenderPass;
+	pipelineCreateInfo.layout = drawPipeline.pipelineLayout;
+
+	result = m_context->device.vkCreateGraphicsPipelines(m_context->device, VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &drawPipeline.pipeline);
+	CHECKVULKANERROR(result);
+
+	return drawPipeline;
+}
+
+Framework::Vulkan::CShaderModule CPresent::CreateDepthResolveFragmentShader(uint32 depthPsm)
+{
+	using namespace Nuanceur;
+
+	auto b = CShaderBuilder();
+	{
+		auto inputTexCoord = CFloat4Lvalue(b.CreateInput(Nuanceur::SEMANTIC_TEXCOORD));
+		auto outputColor = CFloat4Lvalue(b.CreateOutput(Nuanceur::SEMANTIC_SYSTEM_COLOR));
+		auto memoryBuffer = CArrayUintValue(b.CreateUniformArrayUint("memoryBuffer", DESCRIPTOR_LOCATION_BUFFER_MEMORY));
+		auto swizzleTable = CImageUint2DValue(b.CreateImage2DUint(DESCRIPTOR_LOCATION_IMAGE_SWIZZLETABLE));
+
+		auto dParams = CInt4Lvalue(b.CreateUniformInt4("depthParams", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+		auto bufAddress = dParams->x();
+		auto bufWidth = dParams->y();
+		auto dispSize = dParams->zw();
+
+		const uint32 planeCount = m_context->GetPlaneCount();
+
+		auto maxX = dispSize->x() - NewInt(b, 1);
+		auto maxY = dispSize->y() - NewInt(b, 1);
+		auto screenPos = ToInt(inputTexCoord->xy() * ToFloat(dispSize));
+		auto clampedX = Clamp(screenPos->x(), NewInt(b, 0), maxX);
+		auto clampedY = Clamp(screenPos->y(), NewInt(b, 0), maxY);
+		auto ps2Pos = NewInt2(clampedX, clampedY);
+
+		auto rawZ = CUintLvalue(b.CreateVariableUint("rawZ"));
+		float maxZScale = 16777215.0f;
+
+		switch(depthPsm)
+		{
+		default:
+		case CGSHandler::PSMZ32:
+		{
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMZ32>(b, swizzleTable, bufAddress, bufWidth, ps2Pos),
+			    NewInt(b, 0), planeCount);
+			rawZ = CMemoryUtils::Memory_Read32(b, memoryBuffer, address) >> NewUint(b, 8u);
+			maxZScale = 16777215.0f;
+		}
+		break;
+		case CGSHandler::PSMZ24:
+		{
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMZ32>(b, swizzleTable, bufAddress, bufWidth, ps2Pos),
+			    NewInt(b, 0), planeCount);
+			rawZ = CMemoryUtils::Memory_Read32(b, memoryBuffer, address) & NewUint(b, 0x00FFFFFFu);
+			maxZScale = 16777215.0f;
+		}
+		break;
+		case CGSHandler::PSMZ16:
+		case CGSHandler::PSMZ16S:
+		{
+			auto address = CMemoryUtils::ScaleByteAddress(
+			    b, CMemoryUtils::GetPixelAddress<CGsPixelFormats::STORAGEPSMCT16>(b, swizzleTable, bufAddress, bufWidth, ps2Pos),
+			    NewInt(b, 0), planeCount);
+			rawZ = CMemoryUtils::Memory_Read16(b, memoryBuffer, address);
+			maxZScale = 65535.0f;
+		}
+		break;
+		}
+
+		auto zero = NewFloat(b, 0.0f);
+		auto one = NewFloat(b, 1.0f);
+		auto linZ = CFloatLvalue(b.CreateVariableFloat("linZ"));
+		linZ = zero;
+		BeginIf(b, rawZ != NewUint(b, 0u));
+		{
+			auto zF = ToFloat(rawZ);
+			linZ = NewFloat(b, maxZScale) / zF;
+		}
+		EndIf(b);
+
+		outputColor = NewFloat4(linZ, zero, zero, one);
+	}
+
+	Framework::CMemStream shaderStream;
+	Nuanceur::CSpirvShaderGenerator::Generate(shaderStream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_FRAGMENT);
+	shaderStream.Seek(0, Framework::STREAM_SEEK_SET);
+	return Framework::Vulkan::CShaderModule(m_context->device, shaderStream);
+}
+
+PIPELINE CPresent::CreateSsaoPipeline(uint32 mode)
+{
+	PIPELINE drawPipeline;
+	// m_ssaoDescSetLayout is owned by CPresent, keep pipeline.descriptorSetLayout null to avoid double destroy.
+
+	auto vertexShader = CreatePostProcessVertexShader();
+	auto fragmentShader = CreateSsaoFragmentShader(mode);
+
+	VkPushConstantRange pushConstantInfo = {};
+	pushConstantInfo.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	pushConstantInfo.offset = 0;
+	pushConstantInfo.size = sizeof(SSAO_PARAMS);
+
+	auto pipelineLayoutCreateInfo = Framework::Vulkan::PipelineLayoutCreateInfo();
+	pipelineLayoutCreateInfo.pushConstantRangeCount = 1;
+	pipelineLayoutCreateInfo.pPushConstantRanges = &pushConstantInfo;
+	pipelineLayoutCreateInfo.setLayoutCount = 1;
+	pipelineLayoutCreateInfo.pSetLayouts = &m_ssaoDescSetLayout;
+
+	auto result = m_context->device.vkCreatePipelineLayout(m_context->device, &pipelineLayoutCreateInfo, nullptr, &drawPipeline.pipelineLayout);
+	CHECKVULKANERROR(result);
+
+	auto inputAssemblyInfo = Framework::Vulkan::PipelineInputAssemblyStateCreateInfo();
+	inputAssemblyInfo.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+
+	std::vector<VkVertexInputAttributeDescription> vertexAttributes;
+	{
+		VkVertexInputAttributeDescription posAttr = {};
+		posAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		posAttr.offset = offsetof(PRESENT_VERTEX, x);
+		posAttr.location = 0;
+		vertexAttributes.push_back(posAttr);
+
+		VkVertexInputAttributeDescription uvAttr = {};
+		uvAttr.format = VK_FORMAT_R32G32_SFLOAT;
+		uvAttr.offset = offsetof(PRESENT_VERTEX, u);
+		uvAttr.location = 1;
+		vertexAttributes.push_back(uvAttr);
+	}
+
+	VkVertexInputBindingDescription binding = {};
+	binding.stride = sizeof(PRESENT_VERTEX);
+	binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+	auto vertexInputInfo = Framework::Vulkan::PipelineVertexInputStateCreateInfo();
+	vertexInputInfo.vertexBindingDescriptionCount = 1;
+	vertexInputInfo.pVertexBindingDescriptions = &binding;
+	vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(vertexAttributes.size());
+	vertexInputInfo.pVertexAttributeDescriptions = vertexAttributes.data();
+
+	auto rasterStateInfo = Framework::Vulkan::PipelineRasterizationStateCreateInfo();
+	rasterStateInfo.polygonMode = VK_POLYGON_MODE_FILL;
+	rasterStateInfo.cullMode = VK_CULL_MODE_NONE;
+	rasterStateInfo.lineWidth = 1.0f;
+
+	VkPipelineColorBlendAttachmentState blendAttachment = {};
+	blendAttachment.colorWriteMask = 0xF;
+
+	auto colorBlendStateInfo = Framework::Vulkan::PipelineColorBlendStateCreateInfo();
+	colorBlendStateInfo.attachmentCount = 1;
+	colorBlendStateInfo.pAttachments = &blendAttachment;
+
+	auto viewportStateInfo = Framework::Vulkan::PipelineViewportStateCreateInfo();
+	viewportStateInfo.viewportCount = 1;
+	viewportStateInfo.scissorCount = 1;
+
+	auto depthStencilStateInfo = Framework::Vulkan::PipelineDepthStencilStateCreateInfo();
+
+	auto multisampleStateInfo = Framework::Vulkan::PipelineMultisampleStateCreateInfo();
+	multisampleStateInfo.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	static const VkDynamicState dynamicStates[] = {
+	    VK_DYNAMIC_STATE_VIEWPORT,
+	    VK_DYNAMIC_STATE_SCISSOR,
+	};
+	auto dynamicStateInfo = Framework::Vulkan::PipelineDynamicStateCreateInfo();
+	dynamicStateInfo.pDynamicStates = dynamicStates;
+	dynamicStateInfo.dynamicStateCount = sizeof(dynamicStates) / sizeof(dynamicStates[0]);
+
+	VkPipelineShaderStageCreateInfo shaderStages[2] = {
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	    {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	};
+	shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	shaderStages[0].module = vertexShader;
+	shaderStages[0].pName = "main";
+	shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	shaderStages[1].module = fragmentShader;
+	shaderStages[1].pName = "main";
+
+	auto pipelineCreateInfo = Framework::Vulkan::GraphicsPipelineCreateInfo();
+	pipelineCreateInfo.stageCount = 2;
+	pipelineCreateInfo.pStages = shaderStages;
+	pipelineCreateInfo.pInputAssemblyState = &inputAssemblyInfo;
+	pipelineCreateInfo.pVertexInputState = &vertexInputInfo;
+	pipelineCreateInfo.pRasterizationState = &rasterStateInfo;
+	pipelineCreateInfo.pColorBlendState = &colorBlendStateInfo;
+	pipelineCreateInfo.pViewportState = &viewportStateInfo;
+	pipelineCreateInfo.pDepthStencilState = &depthStencilStateInfo;
+	pipelineCreateInfo.pMultisampleState = &multisampleStateInfo;
+	pipelineCreateInfo.pDynamicState = &dynamicStateInfo;
+	pipelineCreateInfo.renderPass = m_resolveRenderPass;
+	pipelineCreateInfo.layout = drawPipeline.pipelineLayout;
+
+	result = m_context->device.vkCreateGraphicsPipelines(m_context->device, VK_NULL_HANDLE, 1, &pipelineCreateInfo, nullptr, &drawPipeline.pipeline);
+	CHECKVULKANERROR(result);
+
+	return drawPipeline;
+}
+
+Framework::Vulkan::CShaderModule CPresent::CreateSsaoFragmentShader(uint32 mode)
+{
+	using namespace Nuanceur;
+
+	auto b = CShaderBuilder();
+	{
+		auto inputTexCoord = CFloat4Lvalue(b.CreateInput(Nuanceur::SEMANTIC_TEXCOORD));
+		auto outputColor = CFloat4Lvalue(b.CreateOutput(Nuanceur::SEMANTIC_SYSTEM_COLOR));
+		auto srcTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_SSAO_SRC));
+		auto depthTex = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_SSAO_DEPTH));
+
+		auto sParams = CInt4Lvalue(b.CreateUniformInt4("ssaoParams", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+		auto sizeF = ToFloat(sParams->xy());
+		auto stepF = ToFloat(sParams->zw());
+
+		auto minF = [&](CFloatValue a, CFloatValue bv) -> CFloatRvalue {
+			return ((a + bv) - Abs(a - bv)) * NewFloat(b, 0.5f);
+		};
+		auto maxF = [&](CFloatValue a, CFloatValue bv) -> CFloatRvalue {
+			return ((a + bv) + Abs(a - bv)) * NewFloat(b, 0.5f);
+		};
+		auto clampF = [&](CFloatValue x, CFloatValue lo, CFloatValue hi) -> CFloatRvalue {
+			return minF(maxF(x, lo), hi);
+		};
+
+		auto zero = NewFloat(b, 0.0f);
+		auto one = NewFloat(b, 1.0f);
+		auto two = NewFloat(b, 2.0f);
+		auto invW = one / sizeF->x();
+		auto invH = one / sizeF->y();
+		auto u = inputTexCoord->x();
+		auto v = inputTexCoord->y();
+
+		if(mode == SSAO_PIPELINE_COMPUTE)
+		{
+			auto centerZ = Sample(depthTex, NewFloat2(u, v))->x();
+			auto outAo = CFloatLvalue(b.CreateVariableFloat("outAo"));
+			outAo = one;
+
+			// Only shade valid 3D geometry (skip empty Z / 2D screens and far sky dome)
+			BeginIf(b, (zero < centerZ) && (centerZ < NewFloat(b, 4200.0f)));
+			{
+				// View-space projection constants (16:9 widescreen, ~55 deg vFOV)
+				auto scaleX = NewFloat(b, 1.7777778f * 0.52f);
+				auto scaleY = NewFloat(b, 0.52f);
+
+				auto viewX = [&](CFloatValue uu, CFloatValue zz) -> CFloatRvalue {
+					return ((uu * two) - one) * scaleX * zz;
+				};
+				auto viewY = [&](CFloatValue vv, CFloatValue zz) -> CFloatRvalue {
+					return ((vv * two) - one) * scaleY * zz;
+				};
+
+				auto cx = viewX(u, centerZ);
+				auto cy = viewY(v, centerZ);
+
+				// Edge-preserving normal reconstruction using min-difference depth derivatives
+				auto zR = Sample(depthTex, NewFloat2(u + invW, v))->x();
+				auto zL = Sample(depthTex, NewFloat2(u - invW, v))->x();
+				auto zD = Sample(depthTex, NewFloat2(u, v + invH))->x();
+				auto zU = Sample(depthTex, NewFloat2(u, v - invH))->x();
+
+				auto dxX = CFloatLvalue(b.CreateVariableFloat("dxX"));
+				auto dxY = CFloatLvalue(b.CreateVariableFloat("dxY"));
+				auto dxZ = CFloatLvalue(b.CreateVariableFloat("dxZ"));
+				dxX = viewX(u + invW, zR) - cx;
+				dxY = viewY(v, zR) - cy;
+				dxZ = zR - centerZ;
+				BeginIf(b, (zero < zL) && ((Abs(centerZ - zL) < Abs(zR - centerZ)) || (zR == zero)));
+				{
+					dxX = cx - viewX(u - invW, zL);
+					dxY = cy - viewY(v, zL);
+					dxZ = centerZ - zL;
+				}
+				EndIf(b);
+
+				auto dyX = CFloatLvalue(b.CreateVariableFloat("dyX"));
+				auto dyY = CFloatLvalue(b.CreateVariableFloat("dyY"));
+				auto dyZ = CFloatLvalue(b.CreateVariableFloat("dyZ"));
+				dyX = viewX(u, zD) - cx;
+				dyY = viewY(v + invH, zD) - cy;
+				dyZ = zD - centerZ;
+				BeginIf(b, (zero < zU) && ((Abs(centerZ - zU) < Abs(zD - centerZ)) || (zD == zero)));
+				{
+					dyX = cx - viewX(u, zU);
+					dyY = cy - viewY(v - invH, zU);
+					dyZ = centerZ - zU;
+				}
+				EndIf(b);
+
+				auto nRawX = (dxY * dyZ) - (dxZ * dyY);
+				auto nRawY = (dxZ * dyX) - (dxX * dyZ);
+				auto nRawZ = (dxX * dyY) - (dxY * dyX);
+				auto nVec = Normalize(NewFloat4(nRawX, nRawY, nRawZ, zero));
+
+				auto nx = CFloatLvalue(b.CreateVariableFloat("nx"));
+				auto ny = CFloatLvalue(b.CreateVariableFloat("ny"));
+				auto nz = CFloatLvalue(b.CreateVariableFloat("nz"));
+				nx = nVec->x();
+				ny = nVec->y();
+				nz = nVec->z();
+				// Ensure normal faces camera (-Z)
+				BeginIf(b, zero < nz);
+				{
+					nx = zero - nx;
+					ny = zero - ny;
+					nz = zero - nz;
+				}
+				EndIf(b);
+
+				// 2x2 pixel checkerboard rotation (4 angles: 0, 11.25, 22.5, 33.75 deg) to break banding
+				auto pxI = ToInt(u * sizeF->x());
+				auto pyI = ToInt(v * sizeF->y());
+				auto rotIdx = (pxI & NewInt(b, 1)) + ((pyI & NewInt(b, 1)) << NewInt(b, 1));
+				auto rotCos = CFloatLvalue(b.CreateVariableFloat("rotCos"));
+				auto rotSin = CFloatLvalue(b.CreateVariableFloat("rotSin"));
+				rotCos = one;
+				rotSin = zero;
+				BeginIf(b, rotIdx == NewInt(b, 1));
+				{
+					rotCos = NewFloat(b, 0.9807853f);
+					rotSin = NewFloat(b, 0.1950903f);
+				}
+				EndIf(b);
+				BeginIf(b, rotIdx == NewInt(b, 2));
+				{
+					rotCos = NewFloat(b, 0.9238795f);
+					rotSin = NewFloat(b, 0.3826834f);
+				}
+				EndIf(b);
+				BeginIf(b, rotIdx == NewInt(b, 3));
+				{
+					rotCos = NewFloat(b, 0.8314696f);
+					rotSin = NewFloat(b, 0.5555702f);
+				}
+				EndIf(b);
+
+				auto occ = CFloatLvalue(b.CreateVariableFloat("occ"));
+				occ = zero;
+
+				auto worldMax = maxF(centerZ * NewFloat(b, 0.14f), NewFloat(b, 0.5f));
+				auto invWorldMax2 = one / (worldMax * worldMax);
+				auto biasCos = NewFloat(b, 0.14f);
+
+				// 8 directions x 2 radii = 16 taps (isotropic in 16:9 screen space)
+				static constexpr int kNumDirs = 8;
+				static constexpr float kRadii[2] = {4.5f, 11.0f};
+				static constexpr float kPi = 3.14159265358979323846f;
+
+				for(int d = 0; d < kNumDirs; ++d)
+				{
+					const float ang = (2.0f * kPi * static_cast<float>(d)) / static_cast<float>(kNumDirs);
+					auto baseC = NewFloat(b, std::cos(ang));
+					auto baseS = NewFloat(b, std::sin(ang));
+					auto dirX = (baseC * rotCos) - (baseS * rotSin);
+					auto dirY = (baseS * rotCos) + (baseC * rotSin);
+
+					for(int rIdx = 0; rIdx < 2; ++rIdx)
+					{
+						// Scale X radius by 9/16 * (640/448) ~= 0.8036 so sampling disk is circular in 16:9
+						auto rU = NewFloat(b, kRadii[rIdx] * 0.8036f) * invW;
+						auto rV = NewFloat(b, kRadii[rIdx]) * invH;
+						auto su = u + (dirX * rU);
+						auto sv = v + (dirY * rV);
+						auto sZ = Sample(depthTex, NewFloat2(su, sv))->x();
+
+						BeginIf(b, zero < sZ);
+						{
+							auto vx = viewX(su, sZ) - cx;
+							auto vy = viewY(sv, sZ) - cy;
+							auto vz = sZ - centerZ;
+							auto dist2 = (vx * vx) + (vy * vy) + (vz * vz) + NewFloat(b, 1e-4f);
+							auto vDir = Normalize(NewFloat4(vx, vy, vz, zero));
+							auto ndotv = (nx * vDir->x()) + (ny * vDir->y()) + (nz * vDir->z());
+							auto aoRaw = maxF(zero, ndotv - biasCos);
+							auto rangeW = clampF(one - (dist2 * invWorldMax2), zero, one);
+							occ = occ + (aoRaw * rangeW);
+						}
+						EndIf(b);
+					}
+				}
+
+				auto skyFade = clampF(one - ((centerZ - NewFloat(b, 2200.0f)) / NewFloat(b, 2000.0f)), zero, one);
+				auto finalOcc = clampF(occ * NewFloat(b, (1.05f * 2.2f / 16.0f)) * skyFade, zero, NewFloat(b, 0.56f));
+				outAo = one - finalOcc;
+			}
+			EndIf(b);
+
+			outputColor = NewFloat4(outAo, outAo, outAo, one);
+		}
+		else
+		{
+			// 5-tap separable depth-aware bilateral blur
+			auto centerAo = Sample(srcTex, NewFloat2(u, v))->x();
+			auto centerZ = Sample(depthTex, NewFloat2(u, v))->x();
+			auto acc = CFloatLvalue(b.CreateVariableFloat("acc"));
+			auto wSum = CFloatLvalue(b.CreateVariableFloat("wSum"));
+			acc = centerAo;
+			wSum = one;
+
+			auto invCenterZ = one / maxF(centerZ, one);
+			auto du = stepF->x() * invW;
+			auto dv = stepF->y() * invH;
+
+			static constexpr int kOffsets[4] = {-2, -1, 1, 2};
+			static constexpr float kSpatialW[4] = {0.65f, 0.90f, 0.90f, 0.65f};
+			for(int i = 0; i < 4; ++i)
+			{
+				auto offF = NewFloat(b, static_cast<float>(kOffsets[i]));
+				auto suv = NewFloat2(u + (du * offF), v + (dv * offF));
+				auto sAo = Sample(srcTex, suv)->x();
+				auto sZ = Sample(depthTex, suv)->x();
+				auto relDz = Abs(sZ - centerZ) * invCenterZ;
+				auto w = NewFloat(b, kSpatialW[i]) / (one + (relDz * relDz * NewFloat(b, 1200.0f)));
+				acc = acc + (sAo * w);
+				wSum = wSum + w;
+			}
+
+			auto blurred = acc / wSum;
+			outputColor = NewFloat4(blurred, blurred, blurred, one);
 		}
 	}
 

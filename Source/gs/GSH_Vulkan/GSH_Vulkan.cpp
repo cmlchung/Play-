@@ -334,6 +334,25 @@ void CGSH_Vulkan::FlipImpl(const DISPLAY_INFO& dispInfo)
 {
 	if(m_present)
 	{
+		auto zbuf = make_convertible<ZBUF>(m_nReg[GS_REG_ZBUF_1]);
+		const uint32 zPsm = zbuf.nPsm | 0x30;
+		uint32 zBufWidth = 0;
+		if(dispInfo.layers[0].enabled && (dispInfo.layers[0].bufWidth != 0))
+		{
+			zBufWidth = dispInfo.layers[0].bufWidth;
+		}
+		else
+		{
+			auto frame = make_convertible<FRAME>(m_nReg[GS_REG_FRAME_1]);
+			zBufWidth = frame.GetWidth();
+		}
+		CPresent::DEPTH_INFO depthInfo = {};
+		depthInfo.valid = (zBufWidth != 0) &&
+		                  ((zPsm == PSMZ32) || (zPsm == PSMZ24) || (zPsm == PSMZ16) || (zPsm == PSMZ16S));
+		depthInfo.bufPtr = zbuf.GetBasePtr();
+		depthInfo.bufWidth = zBufWidth;
+		depthInfo.psm = zPsm;
+		m_present->SetDepthInfo(depthInfo);
 		m_present->SetPresentationViewport(GetPresentationViewport());
 		m_present->DoPresent(dispInfo);
 	}
