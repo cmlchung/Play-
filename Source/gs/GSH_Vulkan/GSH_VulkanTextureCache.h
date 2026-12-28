@@ -36,6 +36,8 @@ namespace GSH_Vulkan
 #endif
 		static constexpr uint32 MAX_TEX_DIM = 1024;
 		static constexpr uint32 MAX_REPLACEMENT_TEX_DIM = 4096;
+		static constexpr uint32 HASH_LANES = 256;
+		static constexpr uint32 HASH_SLOTS_PER_FRAME = 256;
 		static constexpr uint32 DRAW_DESC_BINDING_HW_TEXTURE = 7;
 		static constexpr uint32 DRAW_DESC_BINDING_HW_MATERIAL = 8;
 
@@ -141,6 +143,15 @@ namespace GSH_Vulkan
 		};
 		static_assert(sizeof(DECODE_PUSHCONSTANTS) == 32);
 
+		struct HASH_PUSHCONSTANTS
+		{
+			uint32 pixelMask;
+			uint32 step;
+			uint32 slotOffset;
+			uint32 stepMask;
+		};
+		static_assert(sizeof(HASH_PUSHCONSTANTS) == 16);
+
 		struct TEXTURE_KEY
 		{
 			uint64 texContentHash = 0;
@@ -220,12 +231,21 @@ namespace GSH_Vulkan
 			VkDeviceSize vramBytes = 0;
 		};
 
+		struct PENDING_HASH_JOB
+		{
+			TEXTURE_KEY key;
+			uint32 slot = 0;
+			uint32 texWidth = 0;
+			uint32 texHeight = 0;
+		};
+
 		struct RETIRED_RESOURCES
 		{
 			std::vector<GPU_IMAGE> images;
 			std::vector<VkDescriptorSet> descSets;
 			std::vector<VkDescriptorSet> matDescSets;
 			std::vector<Framework::Vulkan::CBuffer> stagingBuffers;
+			std::vector<PENDING_HASH_JOB> hashJobs;
 		};
 
 		struct CACHE_ENTRY
@@ -263,6 +283,10 @@ namespace GSH_Vulkan
 		void CreateSamplers();
 		void CreateDrawDescriptorResources();
 		void CreateDecodeStagingBuffer();
+		void CreateHashResources();
+		Framework::Vulkan::CShaderModule CreateHashComputeShader();
+		void RecordGpuPixelHash(uint32 texWidth, uint32 texHeight, uint32 slot);
+		void ProcessCompletedHashJobs(uint32 frameIdx);
 
 		PIPELINE CreateDecodePipeline(const DECODE_CAPS&);
 		Framework::Vulkan::CShaderModule CreateDecodeComputeShader(const DECODE_CAPS&);
@@ -289,7 +313,7 @@ namespace GSH_Vulkan
 		bool TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage);
 		bool TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending = nullptr);
 		bool TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending = nullptr);
-		void DumpDecodedTexture(uint64 hash, uint32 width, uint32 height);
+		void DumpDecodedTexture(uint32 width, uint32 height);
 
 		bool IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const;
 		void SetRenderTargetPage(uint32 page, bool affectLow24, bool affectHigh8, bool isRT);
@@ -303,6 +327,13 @@ namespace GSH_Vulkan
 		CPipelineCache<DecodeCapsInt> m_decodePipelines;
 		std::unordered_map<uint32, VkDescriptorSet> m_decodeDescSetCache;
 		Framework::Vulkan::CBuffer m_decodeStagingBuffer;
+
+		Framework::Vulkan::CBuffer m_hashReadbackBuffer;
+		const uint32* m_hashReadbackMapped = nullptr;
+		VkDescriptorSetLayout m_hashDescSetLayout = VK_NULL_HANDLE;
+		VkPipelineLayout m_hashPipelineLayout = VK_NULL_HANDLE;
+		VkPipeline m_hashPipeline = VK_NULL_HANDLE;
+		VkDescriptorSet m_hashDescSet = VK_NULL_HANDLE;
 
 		VkDescriptorSetLayout m_drawDescSetLayout = VK_NULL_HANDLE;
 		VkDescriptorSetLayout m_drawMatDescSetLayout = VK_NULL_HANDLE;

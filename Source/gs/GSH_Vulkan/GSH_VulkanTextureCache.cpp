@@ -52,6 +52,42 @@ namespace
 		return x ^ (x >> 31);
 	}
 
+	inline uint64 FinalizeGpuHash(const uint32* lanes, uint32 width, uint32 height)
+	{
+		uint64 h1 = 0xCBF29CE484222325ULL ^ (static_cast<uint64>(width) << 16) ^ static_cast<uint64>(height);
+		uint64 h2 = 0x84222325CBF29CE4ULL ^ (static_cast<uint64>(height) << 16) ^ static_cast<uint64>(width);
+		for(uint32 i = 0; i < CTextureCache::HASH_LANES; i += 2)
+		{
+			const uint64 w64 = static_cast<uint64>(lanes[i]) | (static_cast<uint64>(lanes[i + 1]) << 32);
+			h1 = (h1 ^ w64) * 0x100000001B3ULL;
+			h2 = (h2 ^ ((w64 << 17) | (w64 >> 47))) * 0x9E3779B185EBCA87ULL;
+		}
+		return SplitMix64(h1 ^ SplitMix64(h2));
+	}
+
+	uint64 ComputePixelHashCpu(const uint8* rgbaPs2, uint32 width, uint32 height)
+	{
+		const uint32 pixelCount = width * height;
+		const uint32 pixelMask = pixelCount - 1u;
+		const uint32 step = std::max<uint32>(1u, pixelCount >> 12);
+		const uint32 stepMask = step - 1u;
+		uint32 lanes[CTextureCache::HASH_LANES];
+		for(uint32 tid = 0; tid < CTextureCache::HASH_LANES; tid++)
+		{
+			uint32 acc = 2166136261u ^ tid;
+			for(uint32 k = 0; k < 16u; k++)
+			{
+				const uint32 sidx = k * CTextureCache::HASH_LANES + tid;
+				const uint32 pidx = ((sidx * step) + ((sidx >> 4) & stepMask)) & pixelMask;
+				uint32 px = 0;
+				std::memcpy(&px, rgbaPs2 + static_cast<size_t>(pidx) * 4u, 4);
+				acc = (acc ^ px) * 16777619u;
+			}
+			lanes[tid] = acc;
+		}
+		return FinalizeGpuHash(lanes, width, height);
+	}
+
 	inline uint64 FastHash64(const uint8* data, size_t len, uint64 seed)
 	{
 		uint64 h1 = seed ^ 0xA0761D6478BD642FULL;
@@ -408,6 +444,7 @@ CTextureCache::CTextureCache(const ContextPtr& context, const FrameCommandBuffer
 	CreateSamplers();
 	CreateDrawDescriptorResources();
 	CreateDecodeStagingBuffer();
+	CreateHashResources();
 	InitTextureReplacementAndDump();
 }
 
@@ -433,9 +470,31 @@ CTextureCache::~CTextureCache()
 		m_retired[i].descSets.clear();
 		m_retired[i].matDescSets.clear();
 		m_retired[i].stagingBuffers.clear();
+		m_retired[i].hashJobs.clear();
 	}
 	m_freeDrawDescSets.clear();
 	m_freeDrawMatDescSets.clear();
+
+	if(m_hashReadbackMapped != nullptr)
+	{
+		m_context->device.vkUnmapMemory(m_context->device, m_hashReadbackBuffer.GetMemory());
+		m_hashReadbackMapped = nullptr;
+	}
+	if(m_hashPipeline != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyPipeline(m_context->device, m_hashPipeline, nullptr);
+		m_hashPipeline = VK_NULL_HANDLE;
+	}
+	if(m_hashPipelineLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyPipelineLayout(m_context->device, m_hashPipelineLayout, nullptr);
+		m_hashPipelineLayout = VK_NULL_HANDLE;
+	}
+	if(m_hashDescSetLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_hashDescSetLayout, nullptr);
+		m_hashDescSetLayout = VK_NULL_HANDLE;
+	}
 
 	for(int f = 0; f < 2; f++)
 	{
@@ -595,6 +654,215 @@ void CTextureCache::CreateDecodeStagingBuffer()
 	    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 	    bufferSize);
 	m_context->annotations.SetBufferName(m_decodeStagingBuffer, "Texture Cache Decode Staging");
+}
+
+Framework::Vulkan::CShaderModule CTextureCache::CreateHashComputeShader()
+{
+	using namespace Nuanceur;
+
+	auto b = CShaderBuilder();
+	b.SetMetadata(CShaderBuilder::METADATA_LOCALSIZE_X, 64);
+
+	{
+		auto gid = CInt4Lvalue(b.CreateInputInt(Nuanceur::SEMANTIC_SYSTEM_GIID));
+		auto srcBuffer = CArrayUintValue(b.CreateUniformArrayUint("srcBuffer", 0));
+		auto dstBuffer = CArrayUintValue(b.CreateUniformArrayUint("dstBuffer", 1));
+		auto params = CInt4Lvalue(b.CreateUniformInt4("params", Nuanceur::UNIFORM_UNIT_PUSHCONSTANT));
+
+		auto pixelMask = ToUint(params->x());
+		auto step = ToUint(params->y());
+		auto slotOffset = params->z();
+		auto stepMask = ToUint(params->w());
+
+		auto tidInt = gid->x();
+		auto tid = ToUint(tidInt);
+		auto acc = CUintLvalue(b.CreateVariableUint("acc"));
+		acc = NewUint(b, 2166136261u) ^ tid;
+		auto prime = NewUint(b, 16777619u);
+
+		for(uint32 k = 0; k < 16u; k++)
+		{
+			auto sidx = tid + NewUint(b, k * HASH_LANES);
+			auto stagger = (sidx >> NewUint(b, 4u)) & stepMask;
+			auto pidx = ((sidx * step) + stagger) & pixelMask;
+			auto px = Load(srcBuffer, ToInt(pidx));
+			acc = (acc ^ px) * prime;
+		}
+		Store(dstBuffer, slotOffset + tidInt, acc);
+	}
+
+	Framework::CMemStream stream;
+	Nuanceur::CSpirvShaderGenerator::Generate(stream, b, Nuanceur::CSpirvShaderGenerator::SHADER_TYPE_COMPUTE);
+	stream.Seek(0, Framework::STREAM_SEEK_SET);
+	return Framework::Vulkan::CShaderModule(m_context->device, stream);
+}
+
+void CTextureCache::CreateHashResources()
+{
+	const VkDeviceSize totalBytes =
+	    static_cast<VkDeviceSize>(CFrameCommandBuffer::MAX_FRAMES) * HASH_SLOTS_PER_FRAME * HASH_LANES * sizeof(uint32);
+	m_hashReadbackBuffer = Framework::Vulkan::CBuffer(
+	    m_context->device,
+	    m_context->physicalDeviceMemoryProperties,
+	    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	    totalBytes);
+	m_context->annotations.SetBufferName(m_hashReadbackBuffer, "Texture Cache Hash Readback");
+
+	void* mapped = nullptr;
+	auto res = m_context->device.vkMapMemory(m_context->device, m_hashReadbackBuffer.GetMemory(), 0, totalBytes, 0, &mapped);
+	if(res == VK_SUCCESS && mapped)
+	{
+		m_hashReadbackMapped = reinterpret_cast<const uint32*>(mapped);
+	}
+
+	VkDescriptorSetLayoutBinding bindings[2] = {};
+	bindings[0].binding = 0;
+	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	bindings[1].binding = 1;
+	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[1].descriptorCount = 1;
+	bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+	auto layoutInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
+	layoutInfo.bindingCount = 2;
+	layoutInfo.pBindings = bindings;
+	res = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &layoutInfo, nullptr, &m_hashDescSetLayout);
+	CHECKVULKANERROR(res);
+
+	VkPushConstantRange pcRange = {};
+	pcRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	pcRange.offset = 0;
+	pcRange.size = sizeof(HASH_PUSHCONSTANTS);
+
+	auto pipeLayoutInfo = Framework::Vulkan::PipelineLayoutCreateInfo();
+	pipeLayoutInfo.setLayoutCount = 1;
+	pipeLayoutInfo.pSetLayouts = &m_hashDescSetLayout;
+	pipeLayoutInfo.pushConstantRangeCount = 1;
+	pipeLayoutInfo.pPushConstantRanges = &pcRange;
+	res = m_context->device.vkCreatePipelineLayout(m_context->device, &pipeLayoutInfo, nullptr, &m_hashPipelineLayout);
+	CHECKVULKANERROR(res);
+
+	auto computeShader = CreateHashComputeShader();
+	auto pipeInfo = Framework::Vulkan::ComputePipelineCreateInfo();
+	pipeInfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	pipeInfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	pipeInfo.stage.pName = "main";
+	pipeInfo.stage.module = computeShader;
+	pipeInfo.layout = m_hashPipelineLayout;
+	res = m_context->device.vkCreateComputePipelines(m_context->device, VK_NULL_HANDLE, 1, &pipeInfo, nullptr, &m_hashPipeline);
+	CHECKVULKANERROR(res);
+
+	auto allocInfo = Framework::Vulkan::DescriptorSetAllocateInfo();
+	allocInfo.descriptorPool = m_context->descriptorPool;
+	allocInfo.descriptorSetCount = 1;
+	allocInfo.pSetLayouts = &m_hashDescSetLayout;
+	res = m_context->device.vkAllocateDescriptorSets(m_context->device, &allocInfo, &m_hashDescSet);
+	CHECKVULKANERROR(res);
+
+	VkDescriptorBufferInfo srcInfo = {};
+	srcInfo.buffer = m_decodeStagingBuffer;
+	srcInfo.range = VK_WHOLE_SIZE;
+
+	VkDescriptorBufferInfo dstInfo = {};
+	dstInfo.buffer = m_hashReadbackBuffer;
+	dstInfo.range = VK_WHOLE_SIZE;
+
+	VkWriteDescriptorSet writes[2] = {};
+	writes[0] = Framework::Vulkan::WriteDescriptorSet();
+	writes[0].dstSet = m_hashDescSet;
+	writes[0].dstBinding = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[0].pBufferInfo = &srcInfo;
+
+	writes[1] = Framework::Vulkan::WriteDescriptorSet();
+	writes[1].dstSet = m_hashDescSet;
+	writes[1].dstBinding = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[1].pBufferInfo = &dstInfo;
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, 2, writes, 0, nullptr);
+}
+
+void CTextureCache::RecordGpuPixelHash(uint32 texWidth, uint32 texHeight, uint32 slot)
+{
+	auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
+	const uint32 pixelCount = texWidth * texHeight;
+	const uint32 step = std::max<uint32>(1u, pixelCount >> 12);
+
+	// Ensure decode shader write to m_decodeStagingBuffer is visible to hash compute read
+	{
+		auto memBarrier = Framework::Vulkan::MemoryBarrier();
+		memBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		memBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		m_context->device.vkCmdPipelineBarrier(
+		    commandBuffer,
+		    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		    0, 1, &memBarrier, 0, nullptr, 0, nullptr);
+	}
+
+	HASH_PUSHCONSTANTS pc = {};
+	pc.pixelMask = pixelCount - 1u;
+	pc.step = step;
+	pc.slotOffset = slot * HASH_LANES;
+	pc.stepMask = step - 1u;
+
+	m_context->device.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_hashPipelineLayout,
+	                                          0, 1, &m_hashDescSet, 0, nullptr);
+	m_context->device.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_hashPipeline);
+	m_context->device.vkCmdPushConstants(commandBuffer, m_hashPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+	m_context->device.vkCmdDispatch(commandBuffer, HASH_LANES / 64u, 1, 1);
+}
+
+void CTextureCache::ProcessCompletedHashJobs(uint32 frameIdx)
+{
+	auto& jobs = m_retired[frameIdx].hashJobs;
+	if(jobs.empty()) return;
+
+	const bool useReplacements = m_replacementsEnabled && (!m_replacementPaths.empty() || !m_materialPaths.empty());
+	if(useReplacements && (m_hashReadbackMapped != nullptr))
+	{
+		for(const auto& job : jobs)
+		{
+			auto entryIt = m_entries.find(job.key);
+			if(entryIt == m_entries.end()) continue;
+
+			const uint64 pixelHash = FinalizeGpuHash(m_hashReadbackMapped + static_cast<size_t>(job.slot) * HASH_LANES,
+			                                         job.texWidth, job.texHeight);
+			auto& entry = entryIt->second;
+			entry.replacementHash = pixelHash;
+
+			auto albIt = m_replacementPaths.find(pixelHash);
+			auto matIt = m_materialPaths.find(pixelHash);
+			const bool hasAlb = (albIt != m_replacementPaths.end());
+			const bool hasMat = (matIt != m_materialPaths.end());
+			if(hasAlb || hasMat)
+			{
+				entry.pendingAsyncUpgrade = true;
+				entry.checkedPreloadGen = ~0ULL;
+				if(m_preloadThread.joinable())
+				{
+					std::lock_guard<std::mutex> lock(m_preloadMutex);
+					if(hasAlb && (m_preloadedAlbedos.find(pixelHash) == m_preloadedAlbedos.end()) &&
+					   (m_failedAlbedoHashes.find(pixelHash) == m_failedAlbedoHashes.end()))
+					{
+						QueuePriorityPreload(pixelHash, albIt->second, false);
+					}
+					if(hasMat && (m_preloadedMaterials.find(pixelHash) == m_preloadedMaterials.end()) &&
+					   (m_failedMaterialHashes.find(pixelHash) == m_failedMaterialHashes.end()))
+					{
+						QueuePriorityPreload(pixelHash, matIt->second, true);
+					}
+				}
+			}
+		}
+	}
+	jobs.clear();
 }
 
 bool CTextureCache::IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const
@@ -835,6 +1103,19 @@ void CTextureCache::OnBeginFrame()
 
 void CTextureCache::PreFlushFrameCommandBuffer()
 {
+	const uint32 currentFrame = m_frameCommandBuffer->GetCurrentFrame();
+	if(!m_retired[currentFrame].hashJobs.empty())
+	{
+		auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
+		auto memBarrier = Framework::Vulkan::MemoryBarrier();
+		memBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+		memBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		m_context->device.vkCmdPipelineBarrier(
+		    commandBuffer,
+		    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		    VK_PIPELINE_STAGE_HOST_BIT,
+		    0, 1, &memBarrier, 0, nullptr, 0, nullptr);
+	}
 }
 
 void CTextureCache::PostFlushFrameCommandBuffer()
@@ -973,6 +1254,7 @@ void CTextureCache::CollectRetiredForFrame(uint32 frameIdx)
 		retired.matDescSets.clear();
 	}
 	retired.stagingBuffers.clear();
+	ProcessCompletedHashJobs(frameIdx);
 }
 
 void CTextureCache::EvictOldestEntry(uint32 currentFrame, const CACHE_ENTRY* skipEntry)
@@ -1355,7 +1637,7 @@ void CTextureCache::RecordDecodeAndMipmap(const TEXTURE_REQUEST& req, const GPU_
 	// 1. Ensure prior writes to memoryBuffer/clutBuffer and prior reads from m_decodeStagingBuffer have completed
 	{
 		auto barrier = Framework::Vulkan::MemoryBarrier();
-		barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		m_context->device.vkCmdPipelineBarrier(
 		    commandBuffer,
@@ -1913,7 +2195,7 @@ bool CTextureCache::TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMA
 	return TryLoadImageFile(it->second, false, currentFrame, outImage);
 }
 
-void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
+void CTextureCache::DumpDecodedTexture(uint32 width, uint32 height)
 {
 	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 4;
 	auto readback = Framework::Vulkan::CBuffer(
@@ -1948,6 +2230,12 @@ void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
 	if(m_context->device.vkMapMemory(m_context->device, readback.GetMemory(), 0, byteSize, 0, &mapped) == VK_SUCCESS && mapped)
 	{
 		const uint8* src = reinterpret_cast<const uint8*>(mapped);
+		const uint64 pixelHash = ComputePixelHashCpu(src, width, height);
+		if(!m_dumpedHashes.insert(pixelHash).second)
+		{
+			m_context->device.vkUnmapMemory(m_context->device, readback.GetMemory());
+			return;
+		}
 		std::vector<uint8> rgba(static_cast<size_t>(byteSize));
 		for(size_t i = 0; i < static_cast<size_t>(width) * height; i++)
 		{
@@ -1962,7 +2250,7 @@ void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
 
 		char nameBuf[64];
 		std::snprintf(nameBuf, sizeof(nameBuf), "%016llx_%ux%u.png",
-		              static_cast<unsigned long long>(hash), width, height);
+		              static_cast<unsigned long long>(pixelHash), width, height);
 		WriteRgbaPng(m_dumpDir / nameBuf, rgba.data(), width, height);
 	}
 }
@@ -2133,38 +2421,24 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 
 	CACHE_ENTRY newEntry;
 	newEntry.lastUsedSerial = m_frameSerial;
+	newEntry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
+	RecordDecodeAndMipmap(req, newEntry.gpuImage);
 
-	bool replaced = false;
-	bool albPending = false;
-	bool matPending = false;
-	uint64 replacementHash = 0;
-	const uint64 genBeforeLookup = m_preloadReadyGen.load(std::memory_order_acquire);
 	const bool useReplacements = m_replacementsEnabled && (!m_replacementPaths.empty() || !m_materialPaths.empty());
-	if(useReplacements || m_dumpEnabled)
+	if(useReplacements && (m_hashPipeline != VK_NULL_HANDLE) && (m_hashReadbackMapped != nullptr))
 	{
-		replacementHash = ComputeDeterministicReplacementHash(req, texContentHash, key.texCsa, key.clutPsm);
-		if(useReplacements)
+		auto& hashJobs = m_retired[currentFrame].hashJobs;
+		if(hashJobs.size() < HASH_SLOTS_PER_FRAME)
 		{
-			replaced = TryLoadReplacementTexture(replacementHash, currentFrame, newEntry.gpuImage, &albPending);
-			TryLoadMaterialMap(replacementHash, currentFrame, newEntry.matImage, &matPending);
+			const uint32 slot = currentFrame * HASH_SLOTS_PER_FRAME + static_cast<uint32>(hashJobs.size());
+			RecordGpuPixelHash(req.texWidth, req.texHeight, slot);
+			hashJobs.push_back({key, slot, req.texWidth, req.texHeight});
 		}
 	}
 
-	newEntry.replacementHash = replacementHash;
-	newEntry.pendingAsyncUpgrade = albPending || matPending;
-	if(newEntry.pendingAsyncUpgrade)
+	if(m_dumpEnabled)
 	{
-		newEntry.checkedPreloadGen = genBeforeLookup;
-	}
-
-	if(!replaced)
-	{
-		newEntry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
-		RecordDecodeAndMipmap(req, newEntry.gpuImage);
-		if(m_dumpEnabled && m_dumpedHashes.insert(replacementHash).second)
-		{
-			DumpDecodedTexture(replacementHash, req.texWidth, req.texHeight);
-		}
+		DumpDecodedTexture(req.texWidth, req.texHeight);
 	}
 
 	m_cacheVramBytes += static_cast<size_t>(newEntry.gpuImage.vramBytes + newEntry.matImage.vramBytes);
