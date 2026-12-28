@@ -318,6 +318,13 @@ void CGSH_Vulkan::NotifyPreferencesChangedImpl()
 		    CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_VISUAL_ENHANCEMENT);
 		m_present->SetVisualEnhancement(visualEnhancement);
 	}
+
+	if(m_textureCache)
+	{
+		const bool hdTextures =
+		    CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_HD_TEXTURES);
+		m_textureCache->SetReplacementsEnabled(hdTextures);
+	}
 }
 
 void CGSH_Vulkan::MarkNewFrame()

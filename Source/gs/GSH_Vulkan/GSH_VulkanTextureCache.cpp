@@ -1,14 +1,24 @@
 #include "GSH_VulkanTextureCache.h"
 #include "GSH_VulkanDrawUtils.h"
 #include "GSH_VulkanMemoryUtils.h"
+#include "AppConfig.h"
+#include "Log.h"
 #include "MemStream.h"
+#include "StdStreamUtils.h"
+#include "bitmap/JPEG.h"
+#include "bitmap/PNG.h"
 #include "string_format.h"
 #include "vulkan/StructDefs.h"
 #include "vulkan/Utils.h"
 #include "nuanceur/Builder.h"
 #include "nuanceur/generators/SpirvShaderGenerator.h"
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#define LOG_NAME ("gsh_vulkan_texcache")
 
 using namespace GSH_Vulkan;
 
@@ -73,6 +83,228 @@ namespace
 		h1 ^= tail;
 		return SplitMix64(h1 ^ SplitMix64(h2 ^ static_cast<uint64>(len)));
 	}
+
+	uint32 PngCrc32(const uint8* data, size_t len)
+	{
+		static uint32 table[256];
+		static bool initialized = false;
+		if(!initialized)
+		{
+			for(uint32 i = 0; i < 256; i++)
+			{
+				uint32 c = i;
+				for(int k = 0; k < 8; k++)
+				{
+					c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+				}
+				table[i] = c;
+			}
+			initialized = true;
+		}
+		uint32 c = 0xFFFFFFFFu;
+		for(size_t i = 0; i < len; i++)
+		{
+			c = table[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+		}
+		return c ^ 0xFFFFFFFFu;
+	}
+
+	void WriteBe32(std::vector<uint8>& out, uint32 v)
+	{
+		out.push_back(static_cast<uint8>((v >> 24) & 0xFFu));
+		out.push_back(static_cast<uint8>((v >> 16) & 0xFFu));
+		out.push_back(static_cast<uint8>((v >> 8) & 0xFFu));
+		out.push_back(static_cast<uint8>(v & 0xFFu));
+	}
+
+	void WritePngChunk(std::vector<uint8>& out, const char type[4], const uint8* data, uint32 len)
+	{
+		WriteBe32(out, len);
+		const size_t typePos = out.size();
+		out.insert(out.end(), type, type + 4);
+		if(len > 0)
+		{
+			out.insert(out.end(), data, data + len);
+		}
+		const uint32 crc = PngCrc32(out.data() + typePos, 4 + len);
+		WriteBe32(out, crc);
+	}
+
+	bool WriteRgbaPng(const fs::path& path, const uint8* rgba, uint32 width, uint32 height)
+	{
+		const size_t rowBytes = static_cast<size_t>(width) * 4;
+		const size_t rawSize = static_cast<size_t>(height) * (1 + rowBytes);
+		std::vector<uint8> raw;
+		raw.reserve(rawSize);
+		for(uint32 y = 0; y < height; y++)
+		{
+			raw.push_back(0); // filter type 0 (None)
+			const uint8* row = rgba + (static_cast<size_t>(y) * rowBytes);
+			raw.insert(raw.end(), row, row + rowBytes);
+		}
+
+		// Build zlib stream using uncompressed DEFLATE stored blocks (max 65535 bytes/block)
+		std::vector<uint8> zbuf;
+		zbuf.reserve(rawSize + (rawSize / 65535 + 2) * 5 + 8);
+		zbuf.push_back(0x78);
+		zbuf.push_back(0x01);
+
+		uint32 s1 = 1;
+		uint32 s2 = 0;
+		for(uint8 b : raw)
+		{
+			s1 = (s1 + b) % 65521u;
+			s2 = (s2 + s1) % 65521u;
+		}
+
+		size_t offset = 0;
+		while(offset < raw.size())
+		{
+			const size_t chunk = std::min<size_t>(65535, raw.size() - offset);
+			const bool isFinal = (offset + chunk) >= raw.size();
+			zbuf.push_back(isFinal ? 0x01 : 0x00);
+			const uint16 len16 = static_cast<uint16>(chunk);
+			const uint16 nlen16 = static_cast<uint16>(~len16);
+			zbuf.push_back(static_cast<uint8>(len16 & 0xFFu));
+			zbuf.push_back(static_cast<uint8>((len16 >> 8) & 0xFFu));
+			zbuf.push_back(static_cast<uint8>(nlen16 & 0xFFu));
+			zbuf.push_back(static_cast<uint8>((nlen16 >> 8) & 0xFFu));
+			zbuf.insert(zbuf.end(), raw.begin() + offset, raw.begin() + offset + chunk);
+			offset += chunk;
+		}
+		WriteBe32(zbuf, (s2 << 16) | s1);
+
+		std::vector<uint8> png;
+		png.reserve(zbuf.size() + 64);
+		static const uint8 kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+		png.insert(png.end(), kSig, kSig + 8);
+
+		std::vector<uint8> ihdr;
+		WriteBe32(ihdr, width);
+		WriteBe32(ihdr, height);
+		ihdr.push_back(8); // bit depth
+		ihdr.push_back(6); // RGBA
+		ihdr.push_back(0); // compression
+		ihdr.push_back(0); // filter
+		ihdr.push_back(0); // interlace
+		WritePngChunk(png, "IHDR", ihdr.data(), static_cast<uint32>(ihdr.size()));
+		WritePngChunk(png, "IDAT", zbuf.data(), static_cast<uint32>(zbuf.size()));
+		WritePngChunk(png, "IEND", nullptr, 0);
+
+		try
+		{
+			auto stream = Framework::CreateOutputStdStream(path.native());
+			stream.Write(png.data(), png.size());
+			return true;
+		}
+		catch(...)
+		{
+			return false;
+		}
+	}
+
+	bool TryParseHexHashPrefix(const std::string& stem, uint64& outHash)
+	{
+		if(stem.size() < 16) return false;
+		if((stem.size() > 16) && (stem[16] != '_') && (stem[16] != '-')) return false;
+		uint64 val = 0;
+		for(size_t i = 0; i < 16; i++)
+		{
+			const char c = stem[i];
+			uint64 nib = 0;
+			if(c >= '0' && c <= '9') nib = static_cast<uint64>(c - '0');
+			else if(c >= 'a' && c <= 'f') nib = static_cast<uint64>(c - 'a' + 10);
+			else if(c >= 'A' && c <= 'F') nib = static_cast<uint64>(c - 'A' + 10);
+			else return false;
+			val = (val << 4) | nib;
+		}
+		outHash = val;
+		return true;
+	}
+
+	// Strip APP1..APP15 (EXIF/ICC/XMP) markers so Framework::CJPEG handles baseline JPEGs from any encoder
+	bool LoadJpegStripped(const fs::path& path, Framework::CBitmap& outBmp)
+	{
+		std::vector<uint8> raw;
+		try
+		{
+			auto stream = Framework::CreateInputStdStream(path.native());
+			stream.Seek(0, Framework::STREAM_SEEK_END);
+			const uint64 sz = stream.Tell();
+			if(sz < 4 || sz > (64ULL * 1024 * 1024)) return false;
+			stream.Seek(0, Framework::STREAM_SEEK_SET);
+			raw.resize(static_cast<size_t>(sz));
+			stream.Read(raw.data(), raw.size());
+		}
+		catch(...)
+		{
+			return false;
+		}
+
+		if(raw[0] != 0xFF || raw[1] != 0xD8) return false;
+
+		std::vector<uint8> cleaned;
+		cleaned.reserve(raw.size());
+		cleaned.push_back(0xFF);
+		cleaned.push_back(0xD8);
+
+		size_t pos = 2;
+		while(pos + 1 < raw.size())
+		{
+			if(raw[pos] != 0xFF)
+			{
+				cleaned.insert(cleaned.end(), raw.begin() + pos, raw.end());
+				break;
+			}
+			while(pos < raw.size() && raw[pos] == 0xFF) pos++;
+			if(pos >= raw.size()) break;
+			const uint8 marker = raw[pos++];
+			if(marker == 0xD9)
+			{
+				cleaned.push_back(0xFF);
+				cleaned.push_back(0xD9);
+				break;
+			}
+			if(marker == 0xDA)
+			{
+				// Start of Scan: copy marker + entropy-coded data through end of file verbatim
+				cleaned.push_back(0xFF);
+				cleaned.push_back(marker);
+				cleaned.insert(cleaned.end(), raw.begin() + pos, raw.end());
+				break;
+			}
+			if((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01)
+			{
+				cleaned.push_back(0xFF);
+				cleaned.push_back(marker);
+				continue;
+			}
+			if(pos + 2 > raw.size()) break;
+			const uint16 segLen = static_cast<uint16>((static_cast<uint16>(raw[pos]) << 8) | raw[pos + 1]);
+			if(segLen < 2 || (pos + segLen) > raw.size()) break;
+			const bool stripApp = (marker >= 0xE1 && marker <= 0xEF);
+			if(!stripApp)
+			{
+				cleaned.push_back(0xFF);
+				cleaned.push_back(marker);
+				cleaned.insert(cleaned.end(), raw.begin() + pos, raw.begin() + pos + segLen);
+			}
+			pos += segLen;
+		}
+
+		try
+		{
+			Framework::CMemStream memStream;
+			memStream.Write(cleaned.data(), cleaned.size());
+			memStream.Seek(0, Framework::STREAM_SEEK_SET);
+			outBmp = Framework::CJPEG::ReadBitmap(memStream);
+			return !outBmp.IsEmpty();
+		}
+		catch(...)
+		{
+			return false;
+		}
+	}
 }
 
 CTextureCache::CTextureCache(const ContextPtr& context, const FrameCommandBufferPtr& frameCommandBuffer, VRAM_PAGE_STATE* pageState)
@@ -85,6 +317,7 @@ CTextureCache::CTextureCache(const ContextPtr& context, const FrameCommandBuffer
 	CreateSamplers();
 	CreateDrawDescriptorResources();
 	CreateDecodeStagingBuffer();
+	InitTextureReplacementAndDump();
 }
 
 CTextureCache::~CTextureCache()
@@ -103,6 +336,7 @@ CTextureCache::~CTextureCache()
 		}
 		m_retired[i].images.clear();
 		m_retired[i].descSets.clear();
+		m_retired[i].stagingBuffers.clear();
 	}
 	m_freeDrawDescSets.clear();
 
@@ -346,6 +580,12 @@ void CTextureCache::NotifyHostTransfer(uint32 addr, uint32 size, uint32 dstPsm, 
 		}
 		SetRenderTargetPage(p, writesLow24, writesHigh8, false);
 	}
+	const uint32 firstBlock = addr >> 8;
+	const uint32 lastBlock = (endByte - 1) >> 8;
+	for(uint32 b = firstBlock; b <= lastBlock; b++)
+	{
+		m_pageState->blockUploadHash[b] = (b == firstBlock) ? xferHash : SplitMix64(xferHash ^ static_cast<uint64>(b - firstBlock));
+	}
 	m_pageState->hostTransferGen++;
 	m_pageState->vramWriteGen++;
 }
@@ -371,6 +611,12 @@ void CTextureCache::NotifyLocalTransfer(uint32 dstAddr, uint32 dstSize, uint32 d
 			m_pageState->pageHashHigh8[p] = 0;
 		}
 		SetRenderTargetPage(p, writesLow24, writesHigh8, true);
+	}
+	const uint32 firstBlock = dstAddr >> 8;
+	const uint32 lastBlock = (endByte - 1) >> 8;
+	for(uint32 b = firstBlock; b <= lastBlock; b++)
+	{
+		m_pageState->blockUploadHash[b] = 0;
 	}
 	m_pageState->vramWriteGen++;
 }
@@ -418,6 +664,7 @@ void CTextureCache::NotifyMemoryReload()
 		m_pageState->pageHashLow24[p] = 0;
 		m_pageState->pageHashHigh8[p] = 0;
 	}
+	m_pageState->blockUploadHash.fill(0);
 	m_pageState->vramWriteGen++;
 }
 
@@ -431,6 +678,23 @@ void CTextureCache::ResetCache()
 	m_entries.clear();
 	m_streamTrackers.clear();
 	m_pageState->Reset();
+}
+
+void CTextureCache::SetReplacementsEnabled(bool enabled)
+{
+	if(enabled == m_replacementsEnabled) return;
+	m_replacementsEnabled = enabled;
+	if(m_replacementsEnabled && !m_replacementsScanned)
+	{
+		ScanReplacementDirectory();
+	}
+	// Evict GPU entries without resetting VRAM page hashes so active stage textures swap live on the next frame
+	const uint32 currentFrame = m_frameCommandBuffer->GetCurrentFrame();
+	for(auto& pair : m_entries)
+	{
+		RetireEntryResources(pair.second, currentFrame);
+	}
+	m_entries.clear();
 }
 
 void CTextureCache::OnBeginFrame()
@@ -563,6 +827,7 @@ void CTextureCache::CollectRetiredForFrame(uint32 frameIdx)
 		m_freeDrawDescSets.insert(m_freeDrawDescSets.end(), retired.descSets.begin(), retired.descSets.end());
 		retired.descSets.clear();
 	}
+	retired.stagingBuffers.clear();
 }
 
 void CTextureCache::EvictOldestEntry(uint32 currentFrame)
@@ -988,9 +1253,16 @@ void CTextureCache::RecordDecodeAndMipmap(const TEXTURE_REQUEST& req, const GPU_
 		                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
 	}
 
-	// 5. Generate hardware mipmap chain via linear blit
-	int32 mipW = static_cast<int32>(req.texWidth);
-	int32 mipH = static_cast<int32>(req.texHeight);
+	RecordMipmapChain(commandBuffer, gpuImage);
+
+	m_context->annotations.PopCommandLabel(commandBuffer);
+}
+
+void CTextureCache::RecordMipmapChain(VkCommandBuffer commandBuffer, const GPU_IMAGE& gpuImage)
+{
+	// Generate hardware mipmap chain via linear blit
+	int32 mipW = static_cast<int32>(gpuImage.width);
+	int32 mipH = static_cast<int32>(gpuImage.height);
 	for(uint32 mip = 1; mip < gpuImage.mipLevels; mip++)
 	{
 		// Transition mip-1: TRANSFER_DST -> TRANSFER_SRC
@@ -1069,8 +1341,299 @@ void CTextureCache::RecordDecodeAndMipmap(const TEXTURE_REQUEST& req, const GPU_
 		    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 		    0, 0, nullptr, 0, nullptr, 1, &imgBarrier);
 	}
+}
 
-	m_context->annotations.PopCommandLabel(commandBuffer);
+void CTextureCache::InitTextureReplacementAndDump()
+{
+	m_replacementPaths.clear();
+	m_dumpedHashes.clear();
+	m_dumpEnabled = false;
+	m_replacementsScanned = false;
+	m_replacementsEnabled = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_CGSHANDLER_HD_TEXTURES);
+
+	fs::path baseTexDir;
+	try
+	{
+		baseTexDir = CAppConfig::GetInstance().GetBasePath() / "textures";
+	}
+	catch(...)
+	{
+	}
+
+	if(m_replacementsEnabled)
+	{
+		ScanReplacementDirectory();
+	}
+
+	if(const char* envDump = std::getenv("PLAY_TEX_DUMP"))
+	{
+		if(envDump[0] != '\0' && std::strcmp(envDump, "0") != 0)
+		{
+			m_dumpDir = (std::strcmp(envDump, "1") == 0) ? (baseTexDir / "dump") : fs::path(envDump);
+			std::error_code ec;
+			fs::create_directories(m_dumpDir, ec);
+			if(!ec)
+			{
+				m_dumpEnabled = true;
+				CLog::GetInstance().Print(LOG_NAME, "Texture dumping enabled -> '%s'.\r\n", m_dumpDir.string().c_str());
+			}
+		}
+	}
+}
+
+void CTextureCache::ScanReplacementDirectory()
+{
+	m_replacementPaths.clear();
+	m_replacementsScanned = true;
+
+	fs::path baseTexDir;
+	try
+	{
+		baseTexDir = CAppConfig::GetInstance().GetBasePath() / "textures";
+	}
+	catch(...)
+	{
+	}
+
+	fs::path replaceDir = baseTexDir / "replacements";
+	if(const char* envRep = std::getenv("PLAY_TEX_REPLACEMENTS"))
+	{
+		if(envRep[0] != '\0')
+		{
+			replaceDir = fs::path(envRep);
+		}
+	}
+
+	std::error_code ec;
+	if(!replaceDir.empty() && fs::exists(replaceDir, ec) && fs::is_directory(replaceDir, ec))
+	{
+		for(const auto& entry : fs::recursive_directory_iterator(replaceDir, fs::directory_options::skip_permission_denied, ec))
+		{
+			if(ec) break;
+			if(!entry.is_regular_file(ec)) continue;
+			std::string ext = entry.path().extension().string();
+			std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			const bool isPng = (ext == ".png");
+			const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
+			if(!isPng && !isJpg) continue;
+			uint64 hash = 0;
+			if(TryParseHexHashPrefix(entry.path().stem().string(), hash))
+			{
+				// Prefer PNG over JPEG if both exist for the same hash
+				auto existing = m_replacementPaths.find(hash);
+				if((existing == m_replacementPaths.end()) || isPng)
+				{
+					m_replacementPaths[hash] = entry.path();
+				}
+			}
+		}
+		if(!m_replacementPaths.empty())
+		{
+			CLog::GetInstance().Print(LOG_NAME, "Indexed %zu HD texture replacement(s) from '%s'.\r\n",
+			                          m_replacementPaths.size(), replaceDir.string().c_str());
+		}
+	}
+}
+
+uint64 CTextureCache::ComputeDeterministicReplacementHash(const TEXTURE_REQUEST& req, uint64 texContentHash, uint8 texCsa, uint8 clutPsm) const
+{
+	uint64 texDetHash = m_pageState->blockUploadHash[req.texBufAddr >> 8];
+	if(texDetHash == 0)
+	{
+		texDetHash = texContentHash;
+	}
+	uint64 clutDetHash = 0;
+	if(req.isIndexed && (req.clutBufPtr < CGSHandler::RAMSIZE))
+	{
+		clutDetHash = m_pageState->blockUploadHash[req.clutBufPtr >> 8];
+	}
+	const uint64 meta =
+	    (static_cast<uint64>(req.texWidth) << 48) ^
+	    (static_cast<uint64>(req.texHeight) << 32) ^
+	    (static_cast<uint64>(req.texPsm) << 16) ^
+	    (static_cast<uint64>(texCsa) << 8) ^
+	    static_cast<uint64>(clutPsm);
+	return SplitMix64(texDetHash ^ SplitMix64(clutDetHash ^ meta));
+}
+
+bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+{
+	auto it = m_replacementPaths.find(hash);
+	if(it == m_replacementPaths.end()) return false;
+
+	std::string ext = it->second.extension().string();
+	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
+
+	Framework::CBitmap bmp;
+	if(isJpg)
+	{
+		if(!LoadJpegStripped(it->second, bmp))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		try
+		{
+			auto stream = Framework::CreateInputStdStream(it->second.native());
+			bmp = Framework::CPNG::ReadBitmap(stream);
+		}
+		catch(...)
+		{
+			return false;
+		}
+	}
+
+	const uint32 w = bmp.GetWidth();
+	const uint32 h = bmp.GetHeight();
+	const uint32 bpp = bmp.GetBitsPerPixel();
+	if((w < 8) || (h < 8) || (w > MAX_REPLACEMENT_TEX_DIM) || (h > MAX_REPLACEMENT_TEX_DIM) || ((bpp != 24) && (bpp != 32)))
+	{
+		return false;
+	}
+
+	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * 4;
+	auto stagingBuffer = Framework::Vulkan::CBuffer(
+	    m_context->device,
+	    m_context->physicalDeviceMemoryProperties,
+	    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	    byteSize);
+
+	void* mapped = nullptr;
+	auto res = m_context->device.vkMapMemory(m_context->device, stagingBuffer.GetMemory(), 0, byteSize, 0, &mapped);
+	if(res != VK_SUCCESS || !mapped)
+	{
+		return false;
+	}
+
+	uint8* dst = reinterpret_cast<uint8*>(mapped);
+	const uint8* srcPixels = bmp.GetPixels();
+	const uint32 srcPitch = bmp.GetPitch();
+	if(bpp == 32)
+	{
+		for(uint32 y = 0; y < h; y++)
+		{
+			const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
+			uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
+			for(uint32 x = 0; x < w; x++)
+			{
+				dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+				dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+				dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
+				// Convert standard PNG alpha [0..255] -> PS2 GS alpha [0..128]
+				dstRow[x * 4 + 3] = static_cast<uint8>((static_cast<uint32>(srcRow[x * 4 + 3]) + 1u) >> 1);
+			}
+		}
+	}
+	else
+	{
+		for(uint32 y = 0; y < h; y++)
+		{
+			const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
+			uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
+			for(uint32 x = 0; x < w; x++)
+			{
+				dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
+				dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
+				dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
+				dstRow[x * 4 + 3] = 0x80; // opaque PS2 GS alpha
+			}
+		}
+	}
+	m_context->device.vkUnmapMemory(m_context->device, stagingBuffer.GetMemory());
+
+	outImage = CreateTextureImage(w, h);
+	auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
+
+	{
+		auto imgBarrier = Framework::Vulkan::ImageMemoryBarrier();
+		imgBarrier.image = outImage.image;
+		imgBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		imgBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		imgBarrier.srcAccessMask = 0;
+		imgBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		imgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		imgBarrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, outImage.mipLevels, 0, 1};
+		m_context->device.vkCmdPipelineBarrier(
+		    commandBuffer,
+		    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		    VK_PIPELINE_STAGE_TRANSFER_BIT,
+		    0, 0, nullptr, 0, nullptr, 1, &imgBarrier);
+	}
+
+	{
+		VkBufferImageCopy copyRegion = {};
+		copyRegion.bufferOffset = 0;
+		copyRegion.bufferRowLength = w;
+		copyRegion.bufferImageHeight = h;
+		copyRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		copyRegion.imageOffset = {0, 0, 0};
+		copyRegion.imageExtent = {w, h, 1};
+		m_context->device.vkCmdCopyBufferToImage(commandBuffer, stagingBuffer, outImage.image,
+		                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion);
+	}
+
+	RecordMipmapChain(commandBuffer, outImage);
+	m_retired[currentFrame].stagingBuffers.push_back(std::move(stagingBuffer));
+	return true;
+}
+
+void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
+{
+	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 4;
+	auto readback = Framework::Vulkan::CBuffer(
+	    m_context->device,
+	    m_context->physicalDeviceMemoryProperties,
+	    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+	    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	    byteSize);
+
+	auto commandBuffer = m_frameCommandBuffer->GetCommandBuffer();
+	{
+		auto memBarrier = Framework::Vulkan::MemoryBarrier();
+		memBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+		memBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		m_context->device.vkCmdPipelineBarrier(
+		    commandBuffer,
+		    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		    VK_PIPELINE_STAGE_TRANSFER_BIT,
+		    0, 1, &memBarrier, 0, nullptr, 0, nullptr);
+	}
+
+	VkBufferCopy copyRegion = {};
+	copyRegion.srcOffset = 0;
+	copyRegion.dstOffset = 0;
+	copyRegion.size = byteSize;
+	m_context->device.vkCmdCopyBuffer(commandBuffer, m_decodeStagingBuffer, readback, 1, &copyRegion);
+
+	m_frameCommandBuffer->Flush();
+	m_context->device.vkQueueWaitIdle(m_context->queue);
+
+	void* mapped = nullptr;
+	if(m_context->device.vkMapMemory(m_context->device, readback.GetMemory(), 0, byteSize, 0, &mapped) == VK_SUCCESS && mapped)
+	{
+		const uint8* src = reinterpret_cast<const uint8*>(mapped);
+		std::vector<uint8> rgba(static_cast<size_t>(byteSize));
+		for(size_t i = 0; i < static_cast<size_t>(width) * height; i++)
+		{
+			rgba[i * 4 + 0] = src[i * 4 + 0];
+			rgba[i * 4 + 1] = src[i * 4 + 1];
+			rgba[i * 4 + 2] = src[i * 4 + 2];
+			// Expand PS2 GS alpha [0..128] -> standard PNG alpha [0..255]
+			const uint32 a = static_cast<uint32>(src[i * 4 + 3]) * 2u;
+			rgba[i * 4 + 3] = static_cast<uint8>(std::min<uint32>(255u, a));
+		}
+		m_context->device.vkUnmapMemory(m_context->device, readback.GetMemory());
+
+		char nameBuf[64];
+		std::snprintf(nameBuf, sizeof(nameBuf), "%016llx_%ux%u.png",
+		              static_cast<unsigned long long>(hash), width, height);
+		WriteRgbaPng(m_dumpDir / nameBuf, rgba.data(), width, height);
+	}
 }
 
 VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass)
@@ -1196,10 +1759,29 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	flushRenderPass();
 
 	CACHE_ENTRY newEntry;
-	newEntry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
 	newEntry.lastUsedSerial = m_frameSerial;
 
-	RecordDecodeAndMipmap(req, newEntry.gpuImage);
+	bool replaced = false;
+	uint64 replacementHash = 0;
+	const bool useReplacements = m_replacementsEnabled && !m_replacementPaths.empty();
+	if(useReplacements || m_dumpEnabled)
+	{
+		replacementHash = ComputeDeterministicReplacementHash(req, texContentHash, key.texCsa, key.clutPsm);
+		if(useReplacements)
+		{
+			replaced = TryLoadReplacementTexture(replacementHash, currentFrame, newEntry.gpuImage);
+		}
+	}
+
+	if(!replaced)
+	{
+		newEntry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
+		RecordDecodeAndMipmap(req, newEntry.gpuImage);
+		if(m_dumpEnabled && m_dumpedHashes.insert(replacementHash).second)
+		{
+			DumpDecodedTexture(replacementHash, req.texWidth, req.texHeight);
+		}
+	}
 
 	auto [insertedIt, inserted] = m_entries.emplace(key, std::move(newEntry));
 	return AcquireDrawDescriptorSet(insertedIt->second, req.fbFormat, req.depthFormat, samplerIdx);

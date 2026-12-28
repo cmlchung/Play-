@@ -4,7 +4,9 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#include "filesystem_def.h"
 #include "Convertible.h"
 #include "GSH_VulkanContext.h"
 #include "GSH_VulkanFrameCommandBuffer.h"
@@ -20,8 +22,10 @@ namespace GSH_Vulkan
 	{
 	public:
 		static constexpr uint32 NUM_VRAM_PAGES = CGSHandler::RAMSIZE / CGsPixelFormats::PAGESIZE;
+		static constexpr uint32 NUM_VRAM_BLOCKS = CGSHandler::RAMSIZE / 256;
 		static constexpr uint32 MAX_CACHE_ENTRIES = 256;
 		static constexpr uint32 MAX_TEX_DIM = 1024;
+		static constexpr uint32 MAX_REPLACEMENT_TEX_DIM = 4096;
 		static constexpr uint32 DRAW_DESC_BINDING_HW_TEXTURE = 7;
 
 		struct VRAM_PAGE_STATE
@@ -30,6 +34,7 @@ namespace GSH_Vulkan
 			std::array<uint32, NUM_VRAM_PAGES> pageGenHigh8;
 			std::array<uint64, NUM_VRAM_PAGES> pageHashLow24;
 			std::array<uint64, NUM_VRAM_PAGES> pageHashHigh8;
+			std::array<uint64, NUM_VRAM_BLOCKS> blockUploadHash;
 			std::array<uint64, NUM_VRAM_PAGES / 64> pageIsRTLow24;
 			std::array<uint64, NUM_VRAM_PAGES / 64> pageIsRTHigh8;
 			uint64 hostTransferGen = 0;
@@ -47,6 +52,7 @@ namespace GSH_Vulkan
 				pageGenHigh8.fill(1);
 				pageHashLow24.fill(0);
 				pageHashHigh8.fill(0);
+				blockUploadHash.fill(0);
 				pageIsRTLow24.fill(0);
 				pageIsRTHigh8.fill(0);
 				hostTransferGen++;
@@ -89,6 +95,7 @@ namespace GSH_Vulkan
 		void NotifyFramebufferWrite(uint32 addr, uint32 size, bool writesLow24, bool writesHigh8);
 		void NotifyMemoryReload();
 		void ResetCache();
+		void SetReplacementsEnabled(bool enabled);
 
 		VkDescriptorSet GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass);
 
@@ -205,6 +212,7 @@ namespace GSH_Vulkan
 		{
 			std::vector<GPU_IMAGE> images;
 			std::vector<VkDescriptorSet> descSets;
+			std::vector<Framework::Vulkan::CBuffer> stagingBuffers;
 		};
 
 		struct CACHE_ENTRY
@@ -236,7 +244,14 @@ namespace GSH_Vulkan
 		void EvictOldestEntry(uint32 currentFrame);
 
 		VkDescriptorSet AcquireDrawDescriptorSet(CACHE_ENTRY&, uint32 fbFormat, uint32 depthFormat, uint32 samplerIdx);
+		void RecordMipmapChain(VkCommandBuffer, const GPU_IMAGE&);
 		void RecordDecodeAndMipmap(const TEXTURE_REQUEST&, const GPU_IMAGE&);
+
+		void InitTextureReplacementAndDump();
+		void ScanReplacementDirectory();
+		uint64 ComputeDeterministicReplacementHash(const TEXTURE_REQUEST&, uint64 texContentHash, uint8 texCsa, uint8 clutPsm) const;
+		bool TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage);
+		void DumpDecodedTexture(uint64 hash, uint32 width, uint32 height);
 
 		bool IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const;
 		void SetRenderTargetPage(uint32 page, bool affectLow24, bool affectHigh8, bool isRT);
@@ -261,6 +276,13 @@ namespace GSH_Vulkan
 		std::unordered_map<uint64, STREAM_ADDR_TRACKER> m_streamTrackers;
 		RETIRED_RESOURCES m_retired[CFrameCommandBuffer::MAX_FRAMES];
 		uint64 m_frameSerial = 1;
+
+		std::unordered_map<uint64, fs::path> m_replacementPaths;
+		std::unordered_set<uint64> m_dumpedHashes;
+		bool m_replacementsEnabled = true;
+		bool m_replacementsScanned = false;
+		bool m_dumpEnabled = false;
+		fs::path m_dumpDir;
 	};
 
 	typedef std::shared_ptr<CTextureCache> TextureCachePtr;

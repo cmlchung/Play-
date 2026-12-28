@@ -26,6 +26,7 @@ struct CPlayExtensionAccess;
 #define PREF_CGSHANDLER_VULKAN_PRESENT_MODE "renderer.vulkan.presentmode"
 #define PREF_CGSHANDLER_POSTPROCESS_MODE "renderer.postprocess"
 #define PREF_CGSHANDLER_VISUAL_ENHANCEMENT "renderer.visualenhancement"
+#define PREF_CGSHANDLER_HD_TEXTURES "renderer.hdtextures"
 #define PREF_CGSHANDLER_RESOLUTION_FACTOR "renderer.opengl.resfactor"
 
 struct GS_RESOLUTION_SCALE

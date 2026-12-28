@@ -429,6 +429,13 @@
         </widget>
        </item>
        <item>
+        <widget class="QCheckBox" name="checkBox_hd_textures">
+         <property name="text">
+          <string>Use HD Textures</string>
+         </property>
+        </widget>
+       </item>
+       <item>
         <widget class="QWidget" name="gs_option_widget" native="true">
          <layout class="QGridLayout" name="gridLayout_2">
           <property name="leftMargin">

@@ -52,6 +52,7 @@ private slots:
 	void on_comboBox_vulkan_present_mode_currentIndexChanged(int index);
 	void on_comboBox_postprocess_mode_currentIndexChanged(int index);
 	void on_checkBox_visual_enhancement_clicked(bool checked);
+	void on_checkBox_hd_textures_clicked(bool checked);
 	void on_button_vulkanDeviceInfo_clicked();
 	void on_comboBox_presentation_mode_currentIndexChanged(int index);
 	void on_comboBox_res_multiplyer_currentIndexChanged(int index);
