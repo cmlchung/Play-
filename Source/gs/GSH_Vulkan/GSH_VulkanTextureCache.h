@@ -29,6 +29,11 @@ namespace GSH_Vulkan
 		static constexpr uint32 NUM_VRAM_PAGES = CGSHandler::RAMSIZE / CGsPixelFormats::PAGESIZE;
 		static constexpr uint32 NUM_VRAM_BLOCKS = CGSHandler::RAMSIZE / 256;
 		static constexpr uint32 MAX_CACHE_ENTRIES = 256;
+#ifdef __ANDROID__
+		static constexpr size_t MAX_CACHE_VRAM_BYTES = 256ULL * 1024 * 1024;
+#else
+		static constexpr size_t MAX_CACHE_VRAM_BYTES = 512ULL * 1024 * 1024;
+#endif
 		static constexpr uint32 MAX_TEX_DIM = 1024;
 		static constexpr uint32 MAX_REPLACEMENT_TEX_DIM = 4096;
 		static constexpr uint32 DRAW_DESC_BINDING_HW_TEXTURE = 7;
@@ -212,6 +217,7 @@ namespace GSH_Vulkan
 			uint32 width = 0;
 			uint32 height = 0;
 			uint32 mipLevels = 1;
+			VkDeviceSize vramBytes = 0;
 		};
 
 		struct RETIRED_RESOURCES
@@ -266,7 +272,7 @@ namespace GSH_Vulkan
 		void DestroyGpuImage(GPU_IMAGE&);
 		void RetireEntryResources(CACHE_ENTRY&, uint32 currentFrame);
 		void CollectRetiredForFrame(uint32 frameIdx);
-		void EvictOldestEntry(uint32 currentFrame);
+		void EvictOldestEntry(uint32 currentFrame, const CACHE_ENTRY* skipEntry = nullptr);
 
 		VkDescriptorSet AcquireDrawDescriptorSet(CACHE_ENTRY&, uint32 fbFormat, uint32 depthFormat, uint32 samplerIdx);
 		void RecordMipmapChain(VkCommandBuffer, const GPU_IMAGE&);
@@ -307,6 +313,7 @@ namespace GSH_Vulkan
 		VkSampler m_samplers[2][2][2] = {};
 
 		std::unordered_map<TEXTURE_KEY, CACHE_ENTRY, TEXTURE_KEY_HASH> m_entries;
+		size_t m_cacheVramBytes = 0;
 		std::unordered_map<uint64, STREAM_ADDR_TRACKER> m_streamTrackers;
 		RETIRED_RESOURCES m_retired[CFrameCommandBuffer::MAX_FRAMES];
 		uint64 m_frameSerial = 1;

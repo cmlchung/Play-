@@ -317,7 +317,7 @@ namespace
 #ifdef __ANDROID__
 	static constexpr size_t MAX_PRELOAD_BYTES = 128ULL * 1024 * 1024;
 #else
-	static constexpr size_t MAX_PRELOAD_BYTES = 256ULL * 1024 * 1024;
+	static constexpr size_t MAX_PRELOAD_BYTES = 512ULL * 1024 * 1024;
 #endif
 
 	bool DecodeImageFileToRgba(const fs::path& path, bool convertPs2Alpha, uint32 maxDim, uint32& outW, uint32& outH, std::vector<uint8>& outRgba)
@@ -421,6 +421,7 @@ CTextureCache::~CTextureCache()
 		DestroyGpuImage(pair.second.matImage);
 	}
 	m_entries.clear();
+	m_cacheVramBytes = 0;
 
 	for(uint32 i = 0; i < CFrameCommandBuffer::MAX_FRAMES; i++)
 	{
@@ -874,6 +875,7 @@ CTextureCache::GPU_IMAGE CTextureCache::CreateTextureImage(uint32 width, uint32 
 	{
 		VkMemoryRequirements memReqs = {};
 		m_context->device.vkGetImageMemoryRequirements(m_context->device, resultImg.image, &memReqs);
+		resultImg.vramBytes = memReqs.size;
 
 		auto allocInfo = Framework::Vulkan::MemoryAllocateInfo();
 		allocInfo.allocationSize = memReqs.size;
@@ -928,6 +930,8 @@ void CTextureCache::RetireEntryResources(CACHE_ENTRY& entry, uint32 currentFrame
 {
 	auto& retired = m_retired[currentFrame];
 	const bool hasMaterial = (entry.matImage.image != VK_NULL_HANDLE);
+	const size_t entryBytes = static_cast<size_t>(entry.gpuImage.vramBytes + entry.matImage.vramBytes);
+	m_cacheVramBytes = (m_cacheVramBytes >= entryBytes) ? (m_cacheVramBytes - entryBytes) : 0;
 	if(entry.gpuImage.image != VK_NULL_HANDLE)
 	{
 		retired.images.push_back(entry.gpuImage);
@@ -971,17 +975,19 @@ void CTextureCache::CollectRetiredForFrame(uint32 frameIdx)
 	retired.stagingBuffers.clear();
 }
 
-void CTextureCache::EvictOldestEntry(uint32 currentFrame)
+void CTextureCache::EvictOldestEntry(uint32 currentFrame, const CACHE_ENTRY* skipEntry)
 {
 	if(m_entries.empty()) return;
-	auto oldestIt = m_entries.begin();
+	auto oldestIt = m_entries.end();
 	for(auto it = m_entries.begin(); it != m_entries.end(); ++it)
 	{
-		if(it->second.lastUsedSerial < oldestIt->second.lastUsedSerial)
+		if(&it->second == skipEntry) continue;
+		if((oldestIt == m_entries.end()) || (it->second.lastUsedSerial < oldestIt->second.lastUsedSerial))
 		{
 			oldestIt = it;
 		}
 	}
+	if(oldestIt == m_entries.end()) return;
 	RetireEntryResources(oldestIt->second, currentFrame);
 	m_entries.erase(oldestIt);
 }
@@ -2071,7 +2077,12 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 						entry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
 						RecordDecodeAndMipmap(req, entry.gpuImage);
 					}
+					m_cacheVramBytes += static_cast<size_t>(entry.gpuImage.vramBytes + entry.matImage.vramBytes);
 					entry.pendingAsyncUpgrade = albPending || matPending;
+					while((m_entries.size() > 1) && (m_cacheVramBytes > MAX_CACHE_VRAM_BYTES))
+					{
+						EvictOldestEntry(currentFrame, &entry);
+					}
 				}
 			}
 		}
@@ -2112,8 +2123,8 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	}
 	tracker.lastMissSerial = m_frameSerial;
 
-	// Cache miss: evict oldest if full, create new VkImage, decode & mipmap
-	if(m_entries.size() >= MAX_CACHE_ENTRIES)
+	// Cache miss: evict oldest entries while over slot count or VRAM budget, then create new VkImage
+	while(!m_entries.empty() && ((m_entries.size() >= MAX_CACHE_ENTRIES) || (m_cacheVramBytes >= MAX_CACHE_VRAM_BYTES)))
 	{
 		EvictOldestEntry(currentFrame);
 	}
@@ -2156,6 +2167,7 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 		}
 	}
 
+	m_cacheVramBytes += static_cast<size_t>(newEntry.gpuImage.vramBytes + newEntry.matImage.vramBytes);
 	auto [insertedIt, inserted] = m_entries.emplace(key, std::move(newEntry));
 	if(outHasMaterial) *outHasMaterial = (insertedIt->second.matImage.image != VK_NULL_HANDLE);
 	return AcquireDrawDescriptorSet(insertedIt->second, req.fbFormat, req.depthFormat, samplerIdx);
