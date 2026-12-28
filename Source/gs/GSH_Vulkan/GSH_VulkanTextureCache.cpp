@@ -203,6 +203,14 @@ namespace
 		}
 	}
 
+	bool HasMaterialSuffix(const std::string& stem)
+	{
+		if(stem.size() < 20) return false;
+		std::string tail = stem.substr(stem.size() - 4);
+		std::transform(tail.begin(), tail.end(), tail.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return (tail == "_nrm") || (tail == "_mat") || (tail == "-nrm") || (tail == "-mat");
+	}
+
 	bool TryParseHexHashPrefix(const std::string& stem, uint64& outHash)
 	{
 		if(stem.size() < 16) return false;
@@ -325,6 +333,7 @@ CTextureCache::~CTextureCache()
 	for(auto& pair : m_entries)
 	{
 		DestroyGpuImage(pair.second.gpuImage);
+		DestroyGpuImage(pair.second.matImage);
 	}
 	m_entries.clear();
 
@@ -336,9 +345,11 @@ CTextureCache::~CTextureCache()
 		}
 		m_retired[i].images.clear();
 		m_retired[i].descSets.clear();
+		m_retired[i].matDescSets.clear();
 		m_retired[i].stagingBuffers.clear();
 	}
 	m_freeDrawDescSets.clear();
+	m_freeDrawMatDescSets.clear();
 
 	for(int f = 0; f < 2; f++)
 	{
@@ -359,6 +370,11 @@ CTextureCache::~CTextureCache()
 	{
 		m_context->device.vkDestroyDescriptorPool(m_context->device, m_drawDescPool, nullptr);
 		m_drawDescPool = VK_NULL_HANDLE;
+	}
+	if(m_drawMatDescSetLayout != VK_NULL_HANDLE)
+	{
+		m_context->device.vkDestroyDescriptorSetLayout(m_context->device, m_drawMatDescSetLayout, nullptr);
+		m_drawMatDescSetLayout = VK_NULL_HANDLE;
 	}
 	if(m_drawDescSetLayout != VK_NULL_HANDLE)
 	{
@@ -421,7 +437,8 @@ void CTextureCache::CreateDrawDescriptorResources()
 	//   binding 4: fbSwizzleTable (STORAGE_IMAGE)
 	//   binding 5: depthSwizzleTable (STORAGE_IMAGE)
 	//   binding 7: hwTexture (COMBINED_IMAGE_SAMPLER)
-	VkDescriptorSetLayoutBinding bindings[5] = {};
+	//   binding 8: hwMaterial (COMBINED_IMAGE_SAMPLER, optional companion normal/specular/cavity map)
+	VkDescriptorSetLayoutBinding bindings[6] = {};
 
 	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -448,11 +465,20 @@ void CTextureCache::CreateDrawDescriptorResources()
 	bindings[4].descriptorCount = 1;
 	bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+	bindings[5].binding = DRAW_DESC_BINDING_HW_MATERIAL;
+	bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	bindings[5].descriptorCount = 1;
+	bindings[5].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
 	auto layoutInfo = Framework::Vulkan::DescriptorSetLayoutCreateInfo();
 	layoutInfo.bindingCount = 5;
 	layoutInfo.pBindings = bindings;
 
 	auto result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &layoutInfo, nullptr, &m_drawDescSetLayout);
+	CHECKVULKANERROR(result);
+
+	layoutInfo.bindingCount = 6;
+	result = m_context->device.vkCreateDescriptorSetLayout(m_context->device, &layoutInfo, nullptr, &m_drawMatDescSetLayout);
 	CHECKVULKANERROR(result);
 
 	static constexpr uint32 MAX_DRAW_DESC_SETS = 2048;
@@ -462,7 +488,7 @@ void CTextureCache::CreateDrawDescriptorResources()
 	poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 	poolSizes[1].descriptorCount = MAX_DRAW_DESC_SETS * 2;
 	poolSizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-	poolSizes[2].descriptorCount = MAX_DRAW_DESC_SETS;
+	poolSizes[2].descriptorCount = MAX_DRAW_DESC_SETS * 2;
 
 	auto poolInfo = Framework::Vulkan::DescriptorPoolCreateInfo();
 	poolInfo.poolSizeCount = 3;
@@ -798,16 +824,23 @@ void CTextureCache::DestroyGpuImage(GPU_IMAGE& img)
 void CTextureCache::RetireEntryResources(CACHE_ENTRY& entry, uint32 currentFrame)
 {
 	auto& retired = m_retired[currentFrame];
+	const bool hasMaterial = (entry.matImage.image != VK_NULL_HANDLE);
 	if(entry.gpuImage.image != VK_NULL_HANDLE)
 	{
 		retired.images.push_back(entry.gpuImage);
 		entry.gpuImage = GPU_IMAGE{};
 	}
+	if(hasMaterial)
+	{
+		retired.images.push_back(entry.matImage);
+		entry.matImage = GPU_IMAGE{};
+	}
+	auto& targetDescList = hasMaterial ? retired.matDescSets : retired.descSets;
 	for(const auto& pair : entry.drawDescSets)
 	{
 		if(pair.second != VK_NULL_HANDLE)
 		{
-			retired.descSets.push_back(pair.second);
+			targetDescList.push_back(pair.second);
 		}
 	}
 	entry.drawDescSets.clear();
@@ -826,6 +859,11 @@ void CTextureCache::CollectRetiredForFrame(uint32 frameIdx)
 	{
 		m_freeDrawDescSets.insert(m_freeDrawDescSets.end(), retired.descSets.begin(), retired.descSets.end());
 		retired.descSets.clear();
+	}
+	if(!retired.matDescSets.empty())
+	{
+		m_freeDrawMatDescSets.insert(m_freeDrawMatDescSets.end(), retired.matDescSets.begin(), retired.matDescSets.end());
+		retired.matDescSets.clear();
 	}
 	retired.stagingBuffers.clear();
 }
@@ -859,18 +897,22 @@ VkDescriptorSet CTextureCache::AcquireDrawDescriptorSet(CACHE_ENTRY& entry, uint
 		return it->second;
 	}
 
+	const bool hasMaterial = (entry.matImage.image != VK_NULL_HANDLE);
+	auto& freeList = hasMaterial ? m_freeDrawMatDescSets : m_freeDrawDescSets;
+	VkDescriptorSetLayout layout = hasMaterial ? m_drawMatDescSetLayout : m_drawDescSetLayout;
+
 	VkDescriptorSet descSet = VK_NULL_HANDLE;
-	if(!m_freeDrawDescSets.empty())
+	if(!freeList.empty())
 	{
-		descSet = m_freeDrawDescSets.back();
-		m_freeDrawDescSets.pop_back();
+		descSet = freeList.back();
+		freeList.pop_back();
 	}
 	else
 	{
 		auto allocInfo = Framework::Vulkan::DescriptorSetAllocateInfo();
 		allocInfo.descriptorPool = m_drawDescPool;
 		allocInfo.descriptorSetCount = 1;
-		allocInfo.pSetLayouts = &m_drawDescSetLayout;
+		allocInfo.pSetLayouts = &layout;
 
 		auto res = m_context->device.vkAllocateDescriptorSets(m_context->device, &allocInfo, &descSet);
 		if(res != VK_SUCCESS)
@@ -908,7 +950,13 @@ VkDescriptorSet CTextureCache::AcquireDrawDescriptorSet(CACHE_ENTRY& entry, uint
 	hwTexInfo.imageView = entry.gpuImage.imageView;
 	hwTexInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-	VkWriteDescriptorSet writes[5] = {
+	VkDescriptorImageInfo hwMatInfo = {};
+	hwMatInfo.sampler = m_samplers[1][clampU][clampV];
+	hwMatInfo.imageView = entry.matImage.imageView;
+	hwMatInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	VkWriteDescriptorSet writes[6] = {
+	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
 	    Framework::Vulkan::WriteDescriptorSet(),
@@ -946,7 +994,16 @@ VkDescriptorSet CTextureCache::AcquireDrawDescriptorSet(CACHE_ENTRY& entry, uint
 	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 	writes[4].pImageInfo = &hwTexInfo;
 
-	m_context->device.vkUpdateDescriptorSets(m_context->device, 5, writes, 0, nullptr);
+	if(hasMaterial)
+	{
+		writes[5].dstSet = descSet;
+		writes[5].dstBinding = DRAW_DESC_BINDING_HW_MATERIAL;
+		writes[5].descriptorCount = 1;
+		writes[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		writes[5].pImageInfo = &hwMatInfo;
+	}
+
+	m_context->device.vkUpdateDescriptorSets(m_context->device, hasMaterial ? 6u : 5u, writes, 0, nullptr);
 	entry.drawDescSets[keyInt] = descSet;
 	return descSet;
 }
@@ -1346,6 +1403,7 @@ void CTextureCache::RecordMipmapChain(VkCommandBuffer commandBuffer, const GPU_I
 void CTextureCache::InitTextureReplacementAndDump()
 {
 	m_replacementPaths.clear();
+	m_materialPaths.clear();
 	m_dumpedHashes.clear();
 	m_dumpEnabled = false;
 	m_replacementsScanned = false;
@@ -1384,6 +1442,7 @@ void CTextureCache::InitTextureReplacementAndDump()
 void CTextureCache::ScanReplacementDirectory()
 {
 	m_replacementPaths.clear();
+	m_materialPaths.clear();
 	m_replacementsScanned = true;
 
 	fs::path baseTexDir;
@@ -1416,21 +1475,23 @@ void CTextureCache::ScanReplacementDirectory()
 			const bool isPng = (ext == ".png");
 			const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
 			if(!isPng && !isJpg) continue;
+			const std::string stem = entry.path().stem().string();
 			uint64 hash = 0;
-			if(TryParseHexHashPrefix(entry.path().stem().string(), hash))
+			if(TryParseHexHashPrefix(stem, hash))
 			{
+				auto& targetMap = HasMaterialSuffix(stem) ? m_materialPaths : m_replacementPaths;
 				// Prefer PNG over JPEG if both exist for the same hash
-				auto existing = m_replacementPaths.find(hash);
-				if((existing == m_replacementPaths.end()) || isPng)
+				auto existing = targetMap.find(hash);
+				if((existing == targetMap.end()) || isPng)
 				{
-					m_replacementPaths[hash] = entry.path();
+					targetMap[hash] = entry.path();
 				}
 			}
 		}
-		if(!m_replacementPaths.empty())
+		if(!m_replacementPaths.empty() || !m_materialPaths.empty())
 		{
-			CLog::GetInstance().Print(LOG_NAME, "Indexed %zu HD texture replacement(s) from '%s'.\r\n",
-			                          m_replacementPaths.size(), replaceDir.string().c_str());
+			CLog::GetInstance().Print(LOG_NAME, "Indexed %zu HD texture replacement(s) and %zu material map(s) from '%s'.\r\n",
+			                          m_replacementPaths.size(), m_materialPaths.size(), replaceDir.string().c_str());
 		}
 	}
 }
@@ -1456,19 +1517,16 @@ uint64 CTextureCache::ComputeDeterministicReplacementHash(const TEXTURE_REQUEST&
 	return SplitMix64(texDetHash ^ SplitMix64(clutDetHash ^ meta));
 }
 
-bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+bool CTextureCache::TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage)
 {
-	auto it = m_replacementPaths.find(hash);
-	if(it == m_replacementPaths.end()) return false;
-
-	std::string ext = it->second.extension().string();
+	std::string ext = path.extension().string();
 	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 	const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
 
 	Framework::CBitmap bmp;
 	if(isJpg)
 	{
-		if(!LoadJpegStripped(it->second, bmp))
+		if(!LoadJpegStripped(path, bmp))
 		{
 			return false;
 		}
@@ -1477,7 +1535,7 @@ bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, 
 	{
 		try
 		{
-			auto stream = Framework::CreateInputStdStream(it->second.native());
+			auto stream = Framework::CreateInputStdStream(path.native());
 			bmp = Framework::CPNG::ReadBitmap(stream);
 		}
 		catch(...)
@@ -1523,13 +1581,15 @@ bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, 
 				dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
 				dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
 				dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
-				// Convert standard PNG alpha [0..255] -> PS2 GS alpha [0..128]
-				dstRow[x * 4 + 3] = static_cast<uint8>((static_cast<uint32>(srcRow[x * 4 + 3]) + 1u) >> 1);
+				dstRow[x * 4 + 3] = convertPs2Alpha
+				                        ? static_cast<uint8>((static_cast<uint32>(srcRow[x * 4 + 3]) + 1u) >> 1)
+				                        : srcRow[x * 4 + 3];
 			}
 		}
 	}
 	else
 	{
+		const uint8 defaultAlpha = convertPs2Alpha ? 0x80 : 0xFF;
 		for(uint32 y = 0; y < h; y++)
 		{
 			const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
@@ -1539,7 +1599,7 @@ bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, 
 				dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
 				dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
 				dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
-				dstRow[x * 4 + 3] = 0x80; // opaque PS2 GS alpha
+				dstRow[x * 4 + 3] = defaultAlpha;
 			}
 		}
 	}
@@ -1580,6 +1640,20 @@ bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, 
 	RecordMipmapChain(commandBuffer, outImage);
 	m_retired[currentFrame].stagingBuffers.push_back(std::move(stagingBuffer));
 	return true;
+}
+
+bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+{
+	auto it = m_replacementPaths.find(hash);
+	if(it == m_replacementPaths.end()) return false;
+	return TryLoadImageFile(it->second, true, currentFrame, outImage);
+}
+
+bool CTextureCache::TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+{
+	auto it = m_materialPaths.find(hash);
+	if(it == m_materialPaths.end()) return false;
+	return TryLoadImageFile(it->second, false, currentFrame, outImage);
 }
 
 void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
@@ -1636,8 +1710,9 @@ void CTextureCache::DumpDecodedTexture(uint64 hash, uint32 width, uint32 height)
 	}
 }
 
-VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass)
+VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass, bool* outHasMaterial)
 {
+	if(outHasMaterial) *outHasMaterial = false;
 	if(req.texWidth < 8 || req.texHeight < 8 || req.texWidth > MAX_TEX_DIM || req.texHeight > MAX_TEX_DIM)
 	{
 		return VK_NULL_HANDLE;
@@ -1714,6 +1789,7 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	if(it != m_entries.end())
 	{
 		it->second.lastUsedSerial = m_frameSerial;
+		if(outHasMaterial) *outHasMaterial = (it->second.matImage.image != VK_NULL_HANDLE);
 		return AcquireDrawDescriptorSet(it->second, req.fbFormat, req.depthFormat, samplerIdx);
 	}
 
@@ -1763,13 +1839,14 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 
 	bool replaced = false;
 	uint64 replacementHash = 0;
-	const bool useReplacements = m_replacementsEnabled && !m_replacementPaths.empty();
+	const bool useReplacements = m_replacementsEnabled && (!m_replacementPaths.empty() || !m_materialPaths.empty());
 	if(useReplacements || m_dumpEnabled)
 	{
 		replacementHash = ComputeDeterministicReplacementHash(req, texContentHash, key.texCsa, key.clutPsm);
 		if(useReplacements)
 		{
 			replaced = TryLoadReplacementTexture(replacementHash, currentFrame, newEntry.gpuImage);
+			TryLoadMaterialMap(replacementHash, currentFrame, newEntry.matImage);
 		}
 	}
 
@@ -1784,5 +1861,6 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	}
 
 	auto [insertedIt, inserted] = m_entries.emplace(key, std::move(newEntry));
+	if(outHasMaterial) *outHasMaterial = (insertedIt->second.matImage.image != VK_NULL_HANDLE);
 	return AcquireDrawDescriptorSet(insertedIt->second, req.fbFormat, req.depthFormat, samplerIdx);
 }

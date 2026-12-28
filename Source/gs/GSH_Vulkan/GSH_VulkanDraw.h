@@ -70,6 +70,12 @@ namespace GSH_Vulkan
 			uint32 framebufferFormat : 6;
 			uint32 depthbufferFormat : 6;
 			uint32 textureUseHardwareImage : 1;
+
+			// When textureUseHardwareImage == 1, textureFormat is unused by PS2 decode and repurposed to flag companion material maps.
+			bool HasHardwareMaterialMap() const
+			{
+				return (textureUseHardwareImage != 0) && (textureFormat != 0);
+			}
 		};
 		static_assert(sizeof(PIPELINE_CAPS) <= sizeof(PipelineCapsInt), "PIPELINE_CAPS too big for PipelineCapsInt");
 

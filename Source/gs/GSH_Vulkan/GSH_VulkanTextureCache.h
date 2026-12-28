@@ -27,6 +27,7 @@ namespace GSH_Vulkan
 		static constexpr uint32 MAX_TEX_DIM = 1024;
 		static constexpr uint32 MAX_REPLACEMENT_TEX_DIM = 4096;
 		static constexpr uint32 DRAW_DESC_BINDING_HW_TEXTURE = 7;
+		static constexpr uint32 DRAW_DESC_BINDING_HW_MATERIAL = 8;
 
 		struct VRAM_PAGE_STATE
 		{
@@ -97,7 +98,7 @@ namespace GSH_Vulkan
 		void ResetCache();
 		void SetReplacementsEnabled(bool enabled);
 
-		VkDescriptorSet GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass);
+		VkDescriptorSet GetOrCreateTexture(const TEXTURE_REQUEST& req, const std::function<void()>& flushRenderPass, bool* outHasMaterial = nullptr);
 
 		void OnBeginFrame() override;
 		void PreFlushFrameCommandBuffer() override;
@@ -212,12 +213,14 @@ namespace GSH_Vulkan
 		{
 			std::vector<GPU_IMAGE> images;
 			std::vector<VkDescriptorSet> descSets;
+			std::vector<VkDescriptorSet> matDescSets;
 			std::vector<Framework::Vulkan::CBuffer> stagingBuffers;
 		};
 
 		struct CACHE_ENTRY
 		{
 			GPU_IMAGE gpuImage;
+			GPU_IMAGE matImage;
 			uint64 lastUsedSerial = 0;
 			std::unordered_map<uint32, VkDescriptorSet> drawDescSets;
 		};
@@ -250,7 +253,9 @@ namespace GSH_Vulkan
 		void InitTextureReplacementAndDump();
 		void ScanReplacementDirectory();
 		uint64 ComputeDeterministicReplacementHash(const TEXTURE_REQUEST&, uint64 texContentHash, uint8 texCsa, uint8 clutPsm) const;
+		bool TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage);
 		bool TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage);
+		bool TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage);
 		void DumpDecodedTexture(uint64 hash, uint32 width, uint32 height);
 
 		bool IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const;
@@ -267,8 +272,10 @@ namespace GSH_Vulkan
 		Framework::Vulkan::CBuffer m_decodeStagingBuffer;
 
 		VkDescriptorSetLayout m_drawDescSetLayout = VK_NULL_HANDLE;
+		VkDescriptorSetLayout m_drawMatDescSetLayout = VK_NULL_HANDLE;
 		VkDescriptorPool m_drawDescPool = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_freeDrawDescSets;
+		std::vector<VkDescriptorSet> m_freeDrawMatDescSets;
 
 		VkSampler m_samplers[2][2][2] = {};
 
@@ -278,6 +285,7 @@ namespace GSH_Vulkan
 		uint64 m_frameSerial = 1;
 
 		std::unordered_map<uint64, fs::path> m_replacementPaths;
+		std::unordered_map<uint64, fs::path> m_materialPaths;
 		std::unordered_set<uint64> m_dumpedHashes;
 		bool m_replacementsEnabled = true;
 		bool m_replacementsScanned = false;

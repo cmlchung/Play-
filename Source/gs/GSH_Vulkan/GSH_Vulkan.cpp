@@ -1550,6 +1550,7 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 	VkDescriptorSet hwTextureDescSet = VK_NULL_HANDLE;
 	uint32 hwRegionClampU = 0;
 	uint32 hwRegionClampV = 0;
+	bool hwHasMaterial = false;
 	if(m_textureCache && prim.nTexture)
 	{
 		const uint64 curClutKey = m_activeClutValid ? static_cast<uint64>(m_activeClutKey) : 0ULL;
@@ -1572,6 +1573,7 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 			hwTextureDescSet = m_lastHwTexLookup.descSet;
 			hwRegionClampU = m_lastHwTexLookup.regionClampU;
 			hwRegionClampV = m_lastHwTexLookup.regionClampV;
+			hwHasMaterial = m_lastHwTexLookup.hasMaterial;
 		}
 		else
 		{
@@ -1646,7 +1648,7 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 				req.fbFormat = pipelineCaps.framebufferFormat;
 				req.depthFormat = pipelineCaps.depthbufferFormat;
 
-				hwTextureDescSet = m_textureCache->GetOrCreateTexture(req, [this]() { m_draw->FlushRenderPass(); });
+				hwTextureDescSet = m_textureCache->GetOrCreateTexture(req, [this]() { m_draw->FlushRenderPass(); }, &hwHasMaterial);
 			}
 
 			m_lastHwTexLookup.valid = true;
@@ -1664,12 +1666,13 @@ void CGSH_Vulkan::SetRenderingContext(uint64 primReg)
 			m_lastHwTexLookup.descSet = hwTextureDescSet;
 			m_lastHwTexLookup.regionClampU = hwRegionClampU;
 			m_lastHwTexLookup.regionClampV = hwRegionClampV;
+			m_lastHwTexLookup.hasMaterial = hwHasMaterial;
 		}
 
 		if(hwTextureDescSet != VK_NULL_HANDLE)
 		{
 			pipelineCaps.textureUseHardwareImage = 1;
-			pipelineCaps.textureFormat = 0;
+			pipelineCaps.textureFormat = hwHasMaterial ? 1 : 0;
 			pipelineCaps.clutFormat = 0;
 			pipelineCaps.textureBlackIsTransparent = 0;
 			pipelineCaps.textureUseLinearFiltering = 0;

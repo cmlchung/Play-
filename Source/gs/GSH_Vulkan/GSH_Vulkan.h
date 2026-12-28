@@ -306,6 +306,7 @@ private:
 		VkDescriptorSet descSet = VK_NULL_HANDLE;
 		uint32 regionClampU = 0;
 		uint32 regionClampV = 0;
+		bool hasMaterial = false;
 	};
 	LAST_HW_TEX_LOOKUP m_lastHwTexLookup;
 

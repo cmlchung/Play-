@@ -19,6 +19,7 @@ enum DESCRIPTORS
 	DESCRIPTOR_LOCATION_IMAGE_SWIZZLETABLE_DEPTH,
 	DESCRIPTOR_LOCATION_UNIFORM_MIPPARAMS,
 	DESCRIPTOR_LOCATION_TEXTURE_HARDWARE,
+	DESCRIPTOR_LOCATION_TEXTURE_MATERIAL,
 };
 
 using namespace GSH_Vulkan;
@@ -173,6 +174,16 @@ PIPELINE CDrawDesktop::CreateDrawPipeline(const PIPELINE_CAPS& caps)
 				setLayoutBinding.descriptorCount = 1;
 				setLayoutBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 				setLayoutBindings.push_back(setLayoutBinding);
+
+				if(caps.HasHardwareMaterialMap())
+				{
+					VkDescriptorSetLayoutBinding matBinding = {};
+					matBinding.binding = DESCRIPTOR_LOCATION_TEXTURE_MATERIAL;
+					matBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+					matBinding.descriptorCount = 1;
+					matBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+					setLayoutBindings.push_back(matBinding);
+				}
 			}
 			else
 			{
@@ -554,6 +565,8 @@ Framework::Vulkan::CShaderModule CDrawDesktop::CreateFragmentShader(const PIPELI
 
 		if(caps.hasTexture)
 		{
+			auto hwMatSample = CFloat4Lvalue(caps.HasHardwareMaterialMap() ? b.CreateVariableFloat("hwMatSample") : textureColor.symbol);
+
 			if(caps.textureUseHardwareImage)
 			{
 				auto hwTexture = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_TEXTURE_HARDWARE));
@@ -582,6 +595,11 @@ Framework::Vulkan::CShaderModule CDrawDesktop::CreateFragmentShader(const PIPELI
 					}
 				}
 				textureColor = Sample(hwTexture, textureSt);
+				if(caps.HasHardwareMaterialMap())
+				{
+					auto hwMaterial = CTexture2DValue(b.CreateTexture2D(DESCRIPTOR_LOCATION_TEXTURE_MATERIAL));
+					hwMatSample = Sample(hwMaterial, textureSt);
+				}
 			}
 			else
 			{
@@ -810,6 +828,76 @@ Framework::Vulkan::CShaderModule CDrawDesktop::CreateFragmentShader(const PIPELI
 			default:
 				assert(false);
 				break;
+			}
+
+			if(caps.HasHardwareMaterialMap())
+			{
+				// Companion normal/specular/cavity map (R=Nx, G=Ny, B=Specular/Glass mask, A=Cavity AO)
+				auto zero = NewFloat(b, 0.0f);
+				auto one = NewFloat(b, 1.0f);
+				auto two = NewFloat(b, 2.0f);
+
+				auto clampF = [&](const CFloatValue& v, float lo, float hi) {
+					return Clamp(NewFloat4(v, zero, zero, zero),
+					             NewFloat4(b, lo, lo, lo, lo),
+					             NewFloat4(b, hi, hi, hi, hi))
+					    ->x();
+				};
+
+				auto nx = (hwMatSample->x() * two) - one;
+				auto ny = (hwMatSample->y() * two) - one;
+				auto specMask = hwMatSample->z() * one;
+				auto cavityAo = hwMatSample->w() * one;
+
+				// Second-order Taylor approximation of sqrt(1 - nx^2 - ny^2)
+				auto nxy2 = clampF((nx * nx) + (ny * ny), 0.0f, 0.90f);
+				auto nz = one - (NewFloat(b, 0.5f) * nxy2) - (NewFloat(b, 0.125f) * nxy2 * nxy2);
+
+				// Overhead-left daylight directional relief (neutral = 1.0 on flat normals)
+				auto nDotL = clampF((nx * NewFloat(b, -0.48f)) + (ny * NewFloat(b, -0.58f)) + (nz * NewFloat(b, 0.657f)), 0.0f, 1.0f);
+				auto relief = nDotL * NewFloat(b, 1.522f);
+				auto diffuseFactor = clampF(NewFloat(b, 0.46f) + (NewFloat(b, 0.54f) * relief), 0.44f, 1.42f);
+				auto cavityFactor = NewFloat(b, 0.46f) + (NewFloat(b, 0.54f) * cavityAo);
+				auto shadeFactor = diffuseFactor * cavityFactor;
+
+				// Dynamic screen-angle view vector for moving sky reflections & sun glints
+				const float scaledW = 640.0f * static_cast<float>(scaleNum) / static_cast<float>(scaleDen);
+				const float scaledH = 448.0f * static_cast<float>(scaleNum) / static_cast<float>(scaleDen);
+				auto sx = (clampF(inputPosition->x() * NewFloat(b, 1.0f / scaledW), 0.0f, 1.0f) * two) - one;
+				auto sy = (clampF(inputPosition->y() * NewFloat(b, 1.0f / scaledH), 0.0f, 1.0f) * two) - one;
+
+				auto hx = NewFloat(b, -0.48f) - (NewFloat(b, 0.38f) * sx);
+				auto hy = NewFloat(b, -0.58f) - (NewFloat(b, 0.32f) * sy);
+				auto hz = NewFloat(b, 1.527f);
+				auto hDotN = clampF(((nx * hx) + (ny * hy) + (nz * hz)) * NewFloat(b, 0.585f), 0.0f, 1.0f);
+				auto s2 = hDotN * hDotN;
+				auto s4 = s2 * s2;
+				auto s8 = s4 * s4;
+
+				// Gate reflections smoothly off during fade-to-black while keeping full sky reflections on shadowed daytime facades
+				auto envScale = CFloatLvalue(b.CreateVariableFloat("envScale"));
+				if(caps.textureFunction == CGSHandler::TEX0_FUNCTION_DECAL)
+				{
+					envScale = NewFloat(b, 1.0f);
+				}
+				else
+				{
+					envScale = clampF((inputColor->x() + inputColor->y() + inputColor->z()) * NewFloat(b, 1.8f), 0.0f, 1.0f);
+				}
+
+				auto reflBand = clampF(NewFloat(b, 0.48f) - (NewFloat(b, 0.38f) * sy) - (NewFloat(b, 0.72f) * ny) + (NewFloat(b, 0.32f) * nx) + (NewFloat(b, 0.18f) * sx), 0.08f, 1.0f);
+				auto skyAmt = specMask * (NewFloat(b, 0.14f) + (NewFloat(b, 0.34f) * reflBand)) * cavityFactor * envScale;
+				auto sunAmt = specMask * s8 * NewFloat(b, 0.62f) * cavityFactor * envScale;
+				auto invSky = one - skyAmt;
+
+				auto baseR = (textureColor->x() * shadeFactor * invSky) + (NewFloat(b, 0.64f) * skyAmt) + (NewFloat(b, 1.00f) * sunAmt);
+				auto baseG = (textureColor->y() * shadeFactor * invSky) + (NewFloat(b, 0.84f) * skyAmt) + (NewFloat(b, 0.97f) * sunAmt);
+				auto baseB = (textureColor->z() * shadeFactor * invSky) + (NewFloat(b, 1.00f) * skyAmt) + (NewFloat(b, 0.90f) * sunAmt);
+				auto origAlpha = textureColor->w() * one;
+
+				textureColor = Clamp(NewFloat4(baseR, baseG, baseB, origAlpha),
+				                     NewFloat4(b, 0.0f, 0.0f, 0.0f, 0.0f),
+				                     NewFloat4(b, 1.0f, 1.0f, 1.0f, 1.0f));
 			}
 		}
 		else
