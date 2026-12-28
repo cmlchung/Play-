@@ -117,12 +117,15 @@ public class LobbyRomUtils
 
 	private static InputStream openRomStream(Context ctx, String pathOrUri) throws IOException
 	{
-		if(pathOrUri.startsWith("content://"))
+		if(pathOrUri.startsWith("content:/"))
 		{
-			InputStream is = ctx.getContentResolver().openInputStream(Uri.parse(pathOrUri));
+			String normalizedUri = pathOrUri.startsWith("content://")
+					? pathOrUri
+					: ("content://" + pathOrUri.substring("content:/".length()));
+			InputStream is = ctx.getContentResolver().openInputStream(Uri.parse(normalizedUri));
 			if(is == null)
 			{
-				throw new IOException("Unable to open ROM URI: " + pathOrUri);
+				throw new IOException("Unable to open ROM URI: " + normalizedUri);
 			}
 			return is;
 		}

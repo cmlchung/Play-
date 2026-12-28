@@ -164,7 +164,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_virtualapplications_play_Bootables
 	auto safPath = ArcadeUtils::FindAndroidArcadeRomFile(subDir, fileName);
 	if(!safPath.empty())
 	{
-		return env->NewStringUTF(safPath.string().c_str());
+		std::string safStr = safPath.string();
+		if((safStr.rfind("content:/", 0) == 0) && (safStr.rfind("content://", 0) != 0))
+		{
+			safStr = "content://" + safStr.substr(9);
+		}
+		return env->NewStringUTF(safStr.c_str());
 	}
 
 	return env->NewStringUTF("");
