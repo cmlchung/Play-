@@ -313,6 +313,89 @@ namespace
 			return false;
 		}
 	}
+
+#ifdef __ANDROID__
+	static constexpr size_t MAX_PRELOAD_BYTES = 128ULL * 1024 * 1024;
+#else
+	static constexpr size_t MAX_PRELOAD_BYTES = 256ULL * 1024 * 1024;
+#endif
+
+	bool DecodeImageFileToRgba(const fs::path& path, bool convertPs2Alpha, uint32 maxDim, uint32& outW, uint32& outH, std::vector<uint8>& outRgba)
+	{
+		std::string ext = path.extension().string();
+		std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
+
+		Framework::CBitmap bmp;
+		if(isJpg)
+		{
+			if(!LoadJpegStripped(path, bmp))
+			{
+				return false;
+			}
+		}
+		else
+		{
+			try
+			{
+				auto stream = Framework::CreateInputStdStream(path.native());
+				bmp = Framework::CPNG::ReadBitmap(stream);
+			}
+			catch(...)
+			{
+				return false;
+			}
+		}
+
+		const uint32 w = bmp.GetWidth();
+		const uint32 h = bmp.GetHeight();
+		const uint32 bpp = bmp.GetBitsPerPixel();
+		if((w < 8) || (h < 8) || (w > maxDim) || (h > maxDim) || ((bpp != 24) && (bpp != 32)))
+		{
+			return false;
+		}
+
+		outW = w;
+		outH = h;
+		outRgba.resize(static_cast<size_t>(w) * h * 4);
+		uint8* dst = outRgba.data();
+		const uint8* srcPixels = bmp.GetPixels();
+		const uint32 srcPitch = bmp.GetPitch();
+		if(bpp == 32)
+		{
+			for(uint32 y = 0; y < h; y++)
+			{
+				const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
+				uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
+				for(uint32 x = 0; x < w; x++)
+				{
+					dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
+					dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+					dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
+					dstRow[x * 4 + 3] = convertPs2Alpha
+					                        ? static_cast<uint8>((static_cast<uint32>(srcRow[x * 4 + 3]) + 1u) >> 1)
+					                        : srcRow[x * 4 + 3];
+				}
+			}
+		}
+		else
+		{
+			const uint8 defaultAlpha = convertPs2Alpha ? 0x80 : 0xFF;
+			for(uint32 y = 0; y < h; y++)
+			{
+				const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
+				uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
+				for(uint32 x = 0; x < w; x++)
+				{
+					dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
+					dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
+					dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
+					dstRow[x * 4 + 3] = defaultAlpha;
+				}
+			}
+		}
+		return true;
+	}
 }
 
 CTextureCache::CTextureCache(const ContextPtr& context, const FrameCommandBufferPtr& frameCommandBuffer, VRAM_PAGE_STATE* pageState)
@@ -330,6 +413,8 @@ CTextureCache::CTextureCache(const ContextPtr& context, const FrameCommandBuffer
 
 CTextureCache::~CTextureCache()
 {
+	StopPreloadThread();
+
 	for(auto& pair : m_entries)
 	{
 		DestroyGpuImage(pair.second.gpuImage);
@@ -710,9 +795,27 @@ void CTextureCache::SetReplacementsEnabled(bool enabled)
 {
 	if(enabled == m_replacementsEnabled) return;
 	m_replacementsEnabled = enabled;
-	if(m_replacementsEnabled && !m_replacementsScanned)
+	if(!m_replacementsEnabled)
+	{
+		StopPreloadThread();
+		std::lock_guard<std::mutex> lock(m_preloadMutex);
+		m_priorityPreloadQueue.clear();
+		m_startupPreloadQueue.clear();
+		m_queuedAlbedoHashes.clear();
+		m_queuedMaterialHashes.clear();
+		m_preloadedAlbedos.clear();
+		m_preloadedMaterials.clear();
+		m_failedAlbedoHashes.clear();
+		m_failedMaterialHashes.clear();
+		m_preloadBytes = 0;
+	}
+	else if(!m_replacementsScanned)
 	{
 		ScanReplacementDirectory();
+	}
+	else if(!m_replacementPaths.empty() || !m_materialPaths.empty())
+	{
+		StartPreloadThread();
 	}
 	// Evict GPU entries without resetting VRAM page hashes so active stage textures swap live on the next frame
 	const uint32 currentFrame = m_frameCommandBuffer->GetCurrentFrame();
@@ -1441,6 +1544,7 @@ void CTextureCache::InitTextureReplacementAndDump()
 
 void CTextureCache::ScanReplacementDirectory()
 {
+	StopPreloadThread();
 	m_replacementPaths.clear();
 	m_materialPaths.clear();
 	m_replacementsScanned = true;
@@ -1492,6 +1596,141 @@ void CTextureCache::ScanReplacementDirectory()
 		{
 			CLog::GetInstance().Print(LOG_NAME, "Indexed %zu HD texture replacement(s) and %zu material map(s) from '%s'.\r\n",
 			                          m_replacementPaths.size(), m_materialPaths.size(), replaceDir.string().c_str());
+			StartPreloadThread();
+		}
+	}
+}
+
+void CTextureCache::StopPreloadThread()
+{
+	{
+		std::lock_guard<std::mutex> lock(m_preloadMutex);
+		m_preloadCancel = true;
+	}
+	m_preloadCv.notify_all();
+	if(m_preloadThread.joinable())
+	{
+		m_preloadThread.join();
+	}
+	std::lock_guard<std::mutex> lock(m_preloadMutex);
+	m_preloadCancel = false;
+}
+
+void CTextureCache::StartPreloadThread()
+{
+	StopPreloadThread();
+	{
+		std::lock_guard<std::mutex> lock(m_preloadMutex);
+		m_priorityPreloadQueue.clear();
+		m_startupPreloadQueue.clear();
+		m_queuedAlbedoHashes.clear();
+		m_queuedMaterialHashes.clear();
+		m_preloadedAlbedos.clear();
+		m_preloadedMaterials.clear();
+		m_failedAlbedoHashes.clear();
+		m_failedMaterialHashes.clear();
+		m_preloadBytes = 0;
+
+		// Interleave each albedo texture with its companion material map so pairs become ready together
+		std::unordered_set<uint64> queuedMat;
+		for(const auto& pair : m_replacementPaths)
+		{
+			m_startupPreloadQueue.push_back(PRELOAD_JOB{pair.first, pair.second, false});
+			auto matIt = m_materialPaths.find(pair.first);
+			if(matIt != m_materialPaths.end())
+			{
+				m_startupPreloadQueue.push_back(PRELOAD_JOB{matIt->first, matIt->second, true});
+				queuedMat.insert(matIt->first);
+			}
+		}
+		for(const auto& pair : m_materialPaths)
+		{
+			if(queuedMat.find(pair.first) == queuedMat.end())
+			{
+				m_startupPreloadQueue.push_back(PRELOAD_JOB{pair.first, pair.second, true});
+			}
+		}
+	}
+	m_preloadThread = std::thread(&CTextureCache::PreloadWorkerLoop, this);
+}
+
+void CTextureCache::QueuePriorityPreload(uint64 hash, const fs::path& path, bool isMaterial)
+{
+	auto& queuedSet = isMaterial ? m_queuedMaterialHashes : m_queuedAlbedoHashes;
+	if(queuedSet.insert(hash).second)
+	{
+		m_priorityPreloadQueue.push_back(PRELOAD_JOB{hash, path, isMaterial});
+		m_preloadCv.notify_one();
+	}
+}
+
+void CTextureCache::PreloadWorkerLoop()
+{
+	while(true)
+	{
+		PRELOAD_JOB job;
+		bool hasJob = false;
+		{
+			std::unique_lock<std::mutex> lock(m_preloadMutex);
+			m_preloadCv.wait(lock, [&]() {
+				return m_preloadCancel ||
+				       !m_priorityPreloadQueue.empty() ||
+				       (!m_startupPreloadQueue.empty() && (m_preloadBytes < MAX_PRELOAD_BYTES));
+			});
+			if(m_preloadCancel) break;
+
+			if(!m_priorityPreloadQueue.empty())
+			{
+				job = std::move(m_priorityPreloadQueue.front());
+				m_priorityPreloadQueue.pop_front();
+				hasJob = true;
+			}
+			else if(!m_startupPreloadQueue.empty() && (m_preloadBytes < MAX_PRELOAD_BYTES))
+			{
+				job = std::move(m_startupPreloadQueue.front());
+				m_startupPreloadQueue.pop_front();
+				hasJob = true;
+			}
+
+			if(hasJob)
+			{
+				auto& loadedMap = job.isMaterial ? m_preloadedMaterials : m_preloadedAlbedos;
+				auto& failedSet = job.isMaterial ? m_failedMaterialHashes : m_failedAlbedoHashes;
+				if((loadedMap.find(job.hash) != loadedMap.end()) || (failedSet.find(job.hash) != failedSet.end()))
+				{
+					auto& queuedSet = job.isMaterial ? m_queuedMaterialHashes : m_queuedAlbedoHashes;
+					queuedSet.erase(job.hash);
+					continue;
+				}
+			}
+		}
+
+		if(!hasJob) continue;
+
+		auto img = std::make_shared<PRELOADED_IMAGE>();
+		const bool ok = DecodeImageFileToRgba(job.path, !job.isMaterial, MAX_REPLACEMENT_TEX_DIM, img->width, img->height, img->rgba);
+
+		{
+			std::lock_guard<std::mutex> lock(m_preloadMutex);
+			auto& queuedSet = job.isMaterial ? m_queuedMaterialHashes : m_queuedAlbedoHashes;
+			queuedSet.erase(job.hash);
+			if(m_preloadCancel) break;
+
+			if(ok)
+			{
+				auto& loadedMap = job.isMaterial ? m_preloadedMaterials : m_preloadedAlbedos;
+				if(loadedMap.find(job.hash) == loadedMap.end())
+				{
+					m_preloadBytes += img->rgba.size();
+					loadedMap.emplace(job.hash, std::move(img));
+				}
+			}
+			else
+			{
+				auto& failedSet = job.isMaterial ? m_failedMaterialHashes : m_failedAlbedoHashes;
+				failedSet.insert(job.hash);
+			}
+			m_preloadReadyGen.fetch_add(1, std::memory_order_release);
 		}
 	}
 }
@@ -1517,42 +1756,16 @@ uint64 CTextureCache::ComputeDeterministicReplacementHash(const TEXTURE_REQUEST&
 	return SplitMix64(texDetHash ^ SplitMix64(clutDetHash ^ meta));
 }
 
-bool CTextureCache::TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage)
+bool CTextureCache::UploadRgbaImage(const PRELOADED_IMAGE& img, uint32 currentFrame, GPU_IMAGE& outImage)
 {
-	std::string ext = path.extension().string();
-	std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	const bool isJpg = (ext == ".jpg") || (ext == ".jpeg");
-
-	Framework::CBitmap bmp;
-	if(isJpg)
-	{
-		if(!LoadJpegStripped(path, bmp))
-		{
-			return false;
-		}
-	}
-	else
-	{
-		try
-		{
-			auto stream = Framework::CreateInputStdStream(path.native());
-			bmp = Framework::CPNG::ReadBitmap(stream);
-		}
-		catch(...)
-		{
-			return false;
-		}
-	}
-
-	const uint32 w = bmp.GetWidth();
-	const uint32 h = bmp.GetHeight();
-	const uint32 bpp = bmp.GetBitsPerPixel();
-	if((w < 8) || (h < 8) || (w > MAX_REPLACEMENT_TEX_DIM) || (h > MAX_REPLACEMENT_TEX_DIM) || ((bpp != 24) && (bpp != 32)))
+	const uint32 w = img.width;
+	const uint32 h = img.height;
+	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(img.rgba.size());
+	if((w < 8) || (h < 8) || (byteSize != static_cast<VkDeviceSize>(w) * h * 4))
 	{
 		return false;
 	}
 
-	const VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * 4;
 	auto stagingBuffer = Framework::Vulkan::CBuffer(
 	    m_context->device,
 	    m_context->physicalDeviceMemoryProperties,
@@ -1566,43 +1779,7 @@ bool CTextureCache::TryLoadImageFile(const fs::path& path, bool convertPs2Alpha,
 	{
 		return false;
 	}
-
-	uint8* dst = reinterpret_cast<uint8*>(mapped);
-	const uint8* srcPixels = bmp.GetPixels();
-	const uint32 srcPitch = bmp.GetPitch();
-	if(bpp == 32)
-	{
-		for(uint32 y = 0; y < h; y++)
-		{
-			const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
-			uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
-			for(uint32 x = 0; x < w; x++)
-			{
-				dstRow[x * 4 + 0] = srcRow[x * 4 + 0];
-				dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
-				dstRow[x * 4 + 2] = srcRow[x * 4 + 2];
-				dstRow[x * 4 + 3] = convertPs2Alpha
-				                        ? static_cast<uint8>((static_cast<uint32>(srcRow[x * 4 + 3]) + 1u) >> 1)
-				                        : srcRow[x * 4 + 3];
-			}
-		}
-	}
-	else
-	{
-		const uint8 defaultAlpha = convertPs2Alpha ? 0x80 : 0xFF;
-		for(uint32 y = 0; y < h; y++)
-		{
-			const uint8* srcRow = srcPixels + (static_cast<size_t>(y) * srcPitch);
-			uint8* dstRow = dst + (static_cast<size_t>(y) * w * 4);
-			for(uint32 x = 0; x < w; x++)
-			{
-				dstRow[x * 4 + 0] = srcRow[x * 3 + 0];
-				dstRow[x * 4 + 1] = srcRow[x * 3 + 1];
-				dstRow[x * 4 + 2] = srcRow[x * 3 + 2];
-				dstRow[x * 4 + 3] = defaultAlpha;
-			}
-		}
-	}
+	std::memcpy(mapped, img.rgba.data(), static_cast<size_t>(byteSize));
 	m_context->device.vkUnmapMemory(m_context->device, stagingBuffer.GetMemory());
 
 	outImage = CreateTextureImage(w, h);
@@ -1642,17 +1819,91 @@ bool CTextureCache::TryLoadImageFile(const fs::path& path, bool convertPs2Alpha,
 	return true;
 }
 
-bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+bool CTextureCache::TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage)
 {
+	PRELOADED_IMAGE decoded;
+	if(!DecodeImageFileToRgba(path, convertPs2Alpha, MAX_REPLACEMENT_TEX_DIM, decoded.width, decoded.height, decoded.rgba))
+	{
+		return false;
+	}
+	return UploadRgbaImage(decoded, currentFrame, outImage);
+}
+
+bool CTextureCache::TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending)
+{
+	if(outPending) *outPending = false;
 	auto it = m_replacementPaths.find(hash);
 	if(it == m_replacementPaths.end()) return false;
+
+	std::shared_ptr<PRELOADED_IMAGE> preloaded;
+	{
+		std::lock_guard<std::mutex> lock(m_preloadMutex);
+		auto preIt = m_preloadedAlbedos.find(hash);
+		if(preIt != m_preloadedAlbedos.end())
+		{
+			preloaded = preIt->second;
+			if(m_preloadBytes > (MAX_PRELOAD_BYTES * 3) / 4)
+			{
+				m_preloadBytes -= preloaded->rgba.size();
+				m_preloadedAlbedos.erase(preIt);
+				m_preloadCv.notify_one();
+			}
+		}
+		else if(m_failedAlbedoHashes.find(hash) != m_failedAlbedoHashes.end())
+		{
+			return false;
+		}
+		else if(m_preloadThread.joinable())
+		{
+			QueuePriorityPreload(hash, it->second, false);
+			if(outPending) *outPending = true;
+			return false;
+		}
+	}
+
+	if(preloaded)
+	{
+		return UploadRgbaImage(*preloaded, currentFrame, outImage);
+	}
 	return TryLoadImageFile(it->second, true, currentFrame, outImage);
 }
 
-bool CTextureCache::TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage)
+bool CTextureCache::TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending)
 {
+	if(outPending) *outPending = false;
 	auto it = m_materialPaths.find(hash);
 	if(it == m_materialPaths.end()) return false;
+
+	std::shared_ptr<PRELOADED_IMAGE> preloaded;
+	{
+		std::lock_guard<std::mutex> lock(m_preloadMutex);
+		auto preIt = m_preloadedMaterials.find(hash);
+		if(preIt != m_preloadedMaterials.end())
+		{
+			preloaded = preIt->second;
+			if(m_preloadBytes > (MAX_PRELOAD_BYTES * 3) / 4)
+			{
+				m_preloadBytes -= preloaded->rgba.size();
+				m_preloadedMaterials.erase(preIt);
+				m_preloadCv.notify_one();
+			}
+		}
+		else if(m_failedMaterialHashes.find(hash) != m_failedMaterialHashes.end())
+		{
+			return false;
+		}
+		else if(m_preloadThread.joinable())
+		{
+			QueuePriorityPreload(hash, it->second, true);
+			if(outPending) *outPending = true;
+			return false;
+		}
+	}
+
+	if(preloaded)
+	{
+		return UploadRgbaImage(*preloaded, currentFrame, outImage);
+	}
 	return TryLoadImageFile(it->second, false, currentFrame, outImage);
 }
 
@@ -1788,9 +2039,44 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	auto it = m_entries.find(key);
 	if(it != m_entries.end())
 	{
-		it->second.lastUsedSerial = m_frameSerial;
-		if(outHasMaterial) *outHasMaterial = (it->second.matImage.image != VK_NULL_HANDLE);
-		return AcquireDrawDescriptorSet(it->second, req.fbFormat, req.depthFormat, samplerIdx);
+		auto& entry = it->second;
+		entry.lastUsedSerial = m_frameSerial;
+		if(entry.pendingAsyncUpgrade)
+		{
+			const uint64 curGen = m_preloadReadyGen.load(std::memory_order_acquire);
+			if(curGen != entry.checkedPreloadGen)
+			{
+				entry.checkedPreloadGen = curGen;
+				bool upgradeReady = false;
+				{
+					std::lock_guard<std::mutex> lock(m_preloadMutex);
+					const uint64 h = entry.replacementHash;
+					const bool needAlb = (m_replacementPaths.find(h) != m_replacementPaths.end());
+					const bool needMat = (m_materialPaths.find(h) != m_materialPaths.end());
+					const bool albDone = !needAlb || (m_preloadedAlbedos.find(h) != m_preloadedAlbedos.end()) || (m_failedAlbedoHashes.find(h) != m_failedAlbedoHashes.end());
+					const bool matDone = !needMat || (m_preloadedMaterials.find(h) != m_preloadedMaterials.end()) || (m_failedMaterialHashes.find(h) != m_failedMaterialHashes.end());
+					upgradeReady = albDone && matDone;
+				}
+				if(upgradeReady)
+				{
+					flushRenderPass();
+					const uint64 h = entry.replacementHash;
+					RetireEntryResources(entry, currentFrame);
+					bool albPending = false;
+					bool matPending = false;
+					const bool rep = TryLoadReplacementTexture(h, currentFrame, entry.gpuImage, &albPending);
+					TryLoadMaterialMap(h, currentFrame, entry.matImage, &matPending);
+					if(!rep)
+					{
+						entry.gpuImage = CreateTextureImage(req.texWidth, req.texHeight);
+						RecordDecodeAndMipmap(req, entry.gpuImage);
+					}
+					entry.pendingAsyncUpgrade = albPending || matPending;
+				}
+			}
+		}
+		if(outHasMaterial) *outHasMaterial = (entry.matImage.image != VK_NULL_HANDLE);
+		return AcquireDrawDescriptorSet(entry, req.fbFormat, req.depthFormat, samplerIdx);
 	}
 
 	// Guard against true streaming FMV/animated textures (brand-new unique content hashes every frame at the same slot).
@@ -1838,16 +2124,26 @@ VkDescriptorSet CTextureCache::GetOrCreateTexture(const TEXTURE_REQUEST& req, co
 	newEntry.lastUsedSerial = m_frameSerial;
 
 	bool replaced = false;
+	bool albPending = false;
+	bool matPending = false;
 	uint64 replacementHash = 0;
+	const uint64 genBeforeLookup = m_preloadReadyGen.load(std::memory_order_acquire);
 	const bool useReplacements = m_replacementsEnabled && (!m_replacementPaths.empty() || !m_materialPaths.empty());
 	if(useReplacements || m_dumpEnabled)
 	{
 		replacementHash = ComputeDeterministicReplacementHash(req, texContentHash, key.texCsa, key.clutPsm);
 		if(useReplacements)
 		{
-			replaced = TryLoadReplacementTexture(replacementHash, currentFrame, newEntry.gpuImage);
-			TryLoadMaterialMap(replacementHash, currentFrame, newEntry.matImage);
+			replaced = TryLoadReplacementTexture(replacementHash, currentFrame, newEntry.gpuImage, &albPending);
+			TryLoadMaterialMap(replacementHash, currentFrame, newEntry.matImage, &matPending);
 		}
+	}
+
+	newEntry.replacementHash = replacementHash;
+	newEntry.pendingAsyncUpgrade = albPending || matPending;
+	if(newEntry.pendingAsyncUpgrade)
+	{
+		newEntry.checkedPreloadGen = genBeforeLookup;
 	}
 
 	if(!replaced)

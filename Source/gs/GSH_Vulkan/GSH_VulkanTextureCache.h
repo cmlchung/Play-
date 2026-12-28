@@ -1,8 +1,13 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -222,7 +227,24 @@ namespace GSH_Vulkan
 			GPU_IMAGE gpuImage;
 			GPU_IMAGE matImage;
 			uint64 lastUsedSerial = 0;
+			uint64 replacementHash = 0;
+			uint64 checkedPreloadGen = 0;
+			bool pendingAsyncUpgrade = false;
 			std::unordered_map<uint32, VkDescriptorSet> drawDescSets;
+		};
+
+		struct PRELOADED_IMAGE
+		{
+			uint32 width = 0;
+			uint32 height = 0;
+			std::vector<uint8> rgba;
+		};
+
+		struct PRELOAD_JOB
+		{
+			uint64 hash = 0;
+			fs::path path;
+			bool isMaterial = false;
 		};
 
 		struct STREAM_ADDR_TRACKER
@@ -252,10 +274,15 @@ namespace GSH_Vulkan
 
 		void InitTextureReplacementAndDump();
 		void ScanReplacementDirectory();
+		void StartPreloadThread();
+		void StopPreloadThread();
+		void PreloadWorkerLoop();
+		void QueuePriorityPreload(uint64 hash, const fs::path& path, bool isMaterial);
+		bool UploadRgbaImage(const PRELOADED_IMAGE& img, uint32 currentFrame, GPU_IMAGE& outImage);
 		uint64 ComputeDeterministicReplacementHash(const TEXTURE_REQUEST&, uint64 texContentHash, uint8 texCsa, uint8 clutPsm) const;
 		bool TryLoadImageFile(const fs::path& path, bool convertPs2Alpha, uint32 currentFrame, GPU_IMAGE& outImage);
-		bool TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage);
-		bool TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage);
+		bool TryLoadReplacementTexture(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending = nullptr);
+		bool TryLoadMaterialMap(uint64 hash, uint32 currentFrame, GPU_IMAGE& outImage, bool* outPending = nullptr);
 		void DumpDecodedTexture(uint64 hash, uint32 width, uint32 height);
 
 		bool IsRenderTargetPage(uint32 page, bool checkLow24, bool checkHigh8) const;
@@ -291,6 +318,22 @@ namespace GSH_Vulkan
 		bool m_replacementsScanned = false;
 		bool m_dumpEnabled = false;
 		fs::path m_dumpDir;
+
+		// Async background preload state (protects decoded RGBA8 CPU buffers & job queues)
+		std::mutex m_preloadMutex;
+		std::condition_variable m_preloadCv;
+		std::thread m_preloadThread;
+		bool m_preloadCancel = false;
+		std::deque<PRELOAD_JOB> m_priorityPreloadQueue;
+		std::deque<PRELOAD_JOB> m_startupPreloadQueue;
+		std::unordered_set<uint64> m_queuedAlbedoHashes;
+		std::unordered_set<uint64> m_queuedMaterialHashes;
+		std::unordered_map<uint64, std::shared_ptr<PRELOADED_IMAGE>> m_preloadedAlbedos;
+		std::unordered_map<uint64, std::shared_ptr<PRELOADED_IMAGE>> m_preloadedMaterials;
+		std::unordered_set<uint64> m_failedAlbedoHashes;
+		std::unordered_set<uint64> m_failedMaterialHashes;
+		size_t m_preloadBytes = 0;
+		std::atomic<uint64> m_preloadReadyGen{0};
 	};
 
 	typedef std::shared_ptr<CTextureCache> TextureCachePtr;
