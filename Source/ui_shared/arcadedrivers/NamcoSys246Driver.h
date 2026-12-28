@@ -13,5 +13,5 @@ public:
 
 private:
 	std::vector<uint8> ReadDongleData(const ARCADE_MACHINE_DEF&);
-	fs::path LocateImageFile(const ARCADE_MACHINE_DEF&, const std::string&);
+	fs::path LocateImageFile(const ARCADE_MACHINE_DEF&, const std::string&, bool allowIsoFallback = false);
 };

@@ -561,6 +561,16 @@ void MainWindow::LoadCDROM(fs::path filePath)
 
 void MainWindow::BootCDROM()
 {
+	auto filePath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_CDROM0_PATH);
+	if(ArcadeUtils::TryBootIsoWithDongle(m_virtualMachine, filePath))
+	{
+		m_lastOpenCommand = LastOpenCommand(BootType::CD, filePath);
+		UpdateUI();
+		m_msgLabel->setText(QString("Loaded arcade disc '%1' with .ps2 dongle.")
+		                        .arg(QString::fromStdString(filePath.filename().string())));
+		return;
+	}
+
 	m_virtualMachine->Pause();
 	m_virtualMachine->Reset();
 	m_virtualMachine->m_ee->m_os->BootFromCDROM();
@@ -568,7 +578,6 @@ void MainWindow::BootCDROM()
 	m_virtualMachine->Resume();
 #endif
 	{
-		auto filePath = CAppConfig::GetInstance().GetPreferencePath(PREF_PS2_CDROM0_PATH);
 		TryRegisterBootable(filePath);
 		TryUpdateLastBootedTime(filePath);
 		m_lastOpenCommand = LastOpenCommand(BootType::CD, filePath);

@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include "Types.h"
+#include "filesystem_def.h"
 #include "ControllerInfo.h"
 
 struct ARCADE_MACHINE_DEF
@@ -46,6 +47,8 @@ struct ARCADE_MACHINE_DEF
 	std::string name;
 	std::string dongleFileName;
 	std::string cdvdFileName;
+	fs::path explicitDonglePath;
+	fs::path explicitCdvdPath;
 	std::string hddFileName;
 	std::string nandFileName;
 	std::map<std::string, uint32> nandMounts;

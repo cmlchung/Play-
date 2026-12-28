@@ -1,10 +1,19 @@
 #include "ArcadeUtils.h"
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <mutex>
+#ifdef _WIN32
+#include <Windows.h>
+#elif defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#include <limits.h>
+#endif
 #include <nlohmann/json.hpp>
 #include "string_format.h"
+#include "DiskUtils.h"
 #include "PathUtils.h"
+#include "PtrStream.h"
 #include "StdStreamUtils.h"
 #include "PS2VM.h"
 #include "PS2VM_Preferences.h"
@@ -13,6 +22,7 @@
 #include "BootablesProcesses.h"
 #include "ArcadeDefinition.h"
 #include "ee/EeExecutor.h"
+#include "saves/McDumpReader.h"
 #ifdef __ANDROID__
 #include "android/AssetManager.h"
 #include "android/AssetStream.h"
@@ -290,6 +300,34 @@ void ApplyParentDefValues(ARCADE_MACHINE_DEF& def, const ARCADE_MACHINE_DEF& par
 	}
 }
 
+namespace
+{
+	std::string ToLowerAscii(std::string s)
+	{
+		std::transform(s.begin(), s.end(), s.begin(),
+		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return s;
+	}
+
+	bool DirContainsExtension(const fs::path& dirPath, const std::string& lowerExt)
+	{
+		std::error_code ec;
+		if(!fs::exists(dirPath, ec) || !fs::is_directory(dirPath, ec))
+		{
+			return false;
+		}
+		for(const auto& entry : fs::directory_iterator(dirPath, ec))
+		{
+			if(ec) break;
+			if(entry.is_regular_file(ec) && (ToLowerAscii(entry.path().extension().string()) == lowerExt))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 #ifdef __ANDROID__
 namespace
 {
@@ -302,13 +340,6 @@ namespace
 
 	std::mutex g_androidArcadeRomMutex;
 	std::vector<ANDROID_ARCADE_ROM_ENTRY> g_androidArcadeRomFiles;
-
-	std::string ToLowerAscii(std::string s)
-	{
-		std::transform(s.begin(), s.end(), s.begin(),
-		               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-		return s;
-	}
 
 	bool ZipContainsFile(const fs::path& archivePath, const std::string& innerPath)
 	{
@@ -357,6 +388,18 @@ namespace
 				{
 					return true;
 				}
+			}
+			//Raw .ps2 dongle fallback (arcaderoms/<id>/*.ps2, <id>.ps2, or Android SAF .ps2)
+			if(fs::exists(arcadeRomPath / (def.id + ".ps2")) ||
+			   DirContainsExtension(arcadeRomPath / def.id, ".ps2") ||
+			   !ArcadeUtils::FindAndroidArcadeRomFile("", def.id + ".ps2").empty() ||
+			   !ArcadeUtils::FindAndroidArcadeRomFileByExtension(def.id, ".ps2").empty())
+			{
+				return true;
+			}
+			if(def.parent.empty() && !ArcadeUtils::FindAndroidArcadeRomFileByExtension("", ".ps2").empty())
+			{
+				return true;
 			}
 			return false;
 		}
@@ -433,6 +476,63 @@ fs::path ArcadeUtils::FindAndroidArcadeRomFile(const std::string& subDir, const 
 	for(const auto& entry : g_androidArcadeRomFiles)
 	{
 		if(entry.lowerFileName == targetFile)
+		{
+			return fs::path(entry.fileUri);
+		}
+	}
+	return fs::path();
+}
+
+fs::path ArcadeUtils::FindAndroidArcadeRomFileByExtension(const std::string& subDir, const std::string& extension)
+{
+	std::string targetSubDir = ToLowerAscii(subDir);
+	std::string targetExt = ToLowerAscii(extension);
+	if(targetExt.empty())
+	{
+		return fs::path();
+	}
+	if(targetExt.front() != '.')
+	{
+		targetExt.insert(targetExt.begin(), '.');
+	}
+	std::lock_guard<std::mutex> lock(g_androidArcadeRomMutex);
+
+	auto hasTargetExt = [&](const std::string& fileName) {
+		return (fileName.size() > targetExt.size()) &&
+		       (fileName.compare(fileName.size() - targetExt.size(), targetExt.size(), targetExt) == 0);
+	};
+
+	if(!targetSubDir.empty())
+	{
+		std::string prefix = targetSubDir + "/";
+		std::string nested = "/" + targetSubDir + "/";
+		for(const auto& entry : g_androidArcadeRomFiles)
+		{
+			if(!hasTargetExt(entry.lowerFileName)) continue;
+			if(entry.normalizedRelPath.rfind(prefix, 0) == 0)
+			{
+				std::string remainder = entry.normalizedRelPath.substr(prefix.size());
+				if(remainder.find('/') == std::string::npos)
+				{
+					return fs::path(entry.fileUri);
+				}
+			}
+			auto pos = entry.normalizedRelPath.rfind(nested);
+			if(pos != std::string::npos)
+			{
+				std::string remainder = entry.normalizedRelPath.substr(pos + nested.size());
+				if(remainder.find('/') == std::string::npos)
+				{
+					return fs::path(entry.fileUri);
+				}
+			}
+		}
+		return fs::path();
+	}
+
+	for(const auto& entry : g_androidArcadeRomFiles)
+	{
+		if(hasTargetExt(entry.lowerFileName))
 		{
 			return fs::path(entry.fileUri);
 		}
@@ -579,17 +679,8 @@ static CArcadeDriver* g_drivers[] =
 };
 // clang-format on
 
-void ArcadeUtils::BootArcadeMachine(CPS2VM* virtualMachine, const fs::path& arcadeDefFilename)
+static void BootArcadeMachineDef(CPS2VM* virtualMachine, const ARCADE_MACHINE_DEF& def)
 {
-	auto arcadeDefsPath = Framework::PathUtils::GetAppResourcesPath() / "arcadedefs";
-	auto def = ReadArcadeMachineDefinition(arcadeDefsPath / arcadeDefFilename);
-	if(!def.parent.empty())
-	{
-		auto parentDefPath = arcadeDefsPath / (def.parent + ".arcadedef");
-		auto parentDef = ReadArcadeMachineDefinition(parentDefPath);
-		ApplyParentDefValues(def, parentDef);
-	}
-
 	//Reset PS2VM
 	virtualMachine->Pause();
 	virtualMachine->Reset(PS2::EE_EXT_RAM_SIZE, PS2::IOP_EXT_RAM_SIZE);
@@ -621,6 +712,228 @@ void ArcadeUtils::BootArcadeMachine(CPS2VM* virtualMachine, const fs::path& arca
 #if !defined(DEBUGGER_INCLUDED) && !defined(__ANDROID__)
 	virtualMachine->Resume();
 #endif
+}
 
+void ArcadeUtils::BootArcadeMachine(CPS2VM* virtualMachine, const fs::path& arcadeDefFilename)
+{
+	auto arcadeDefsPath = Framework::PathUtils::GetAppResourcesPath() / "arcadedefs";
+	auto def = ReadArcadeMachineDefinition(arcadeDefsPath / arcadeDefFilename);
+	if(!def.parent.empty())
+	{
+		auto parentDefPath = arcadeDefsPath / (def.parent + ".arcadedef");
+		auto parentDef = ReadArcadeMachineDefinition(parentDefPath);
+		ApplyParentDefValues(def, parentDef);
+	}
+
+	BootArcadeMachineDef(virtualMachine, def);
 	TryUpdateLastBootedTime(arcadeDefFilename);
+}
+
+bool ArcadeUtils::TryBootIsoWithDongle(CPS2VM* virtualMachine, const fs::path& isoPath)
+{
+	std::error_code ec;
+	const std::string extLower = ToLowerAscii(isoPath.extension().string());
+	if((extLower != ".iso") && (extLower != ".chd"))
+	{
+		return false;
+	}
+	if(!fs::exists(isoPath, ec) || !fs::is_regular_file(isoPath, ec))
+	{
+		return false;
+	}
+
+	//Collect sibling .ps2 files in the disc's folder (and fall back to Play.exe dir / CWD)
+	std::vector<fs::path> ps2SearchDirs;
+	auto addDirUnique = [&](const fs::path& p) {
+		if(p.empty()) return;
+		std::error_code dec;
+		if(!fs::exists(p, dec) || !fs::is_directory(p, dec)) return;
+		for(const auto& existing : ps2SearchDirs)
+		{
+			if(existing == p) return;
+			if(fs::equivalent(existing, p, dec) && !dec) return;
+		}
+		ps2SearchDirs.push_back(p);
+	};
+	fs::path parentDir = isoPath.parent_path();
+	addDirUnique(parentDir);
+#ifdef _WIN32
+	{
+		wchar_t buf[MAX_PATH * 4];
+		DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+		if(len > 0 && len < std::size(buf))
+		{
+			addDirUnique(fs::path(buf).parent_path());
+		}
+	}
+#elif defined(__linux__) && !defined(__ANDROID__)
+	{
+		char buf[PATH_MAX];
+		ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+		if(len > 0)
+		{
+			buf[len] = '\0';
+			addDirUnique(fs::path(buf).parent_path());
+		}
+	}
+#endif
+	addDirUnique(fs::current_path(ec));
+
+	std::vector<fs::path> ps2Files;
+	for(const auto& dir : ps2SearchDirs)
+	{
+		for(const auto& entry : fs::directory_iterator(dir, ec))
+		{
+			if(ec) break;
+			if(entry.is_regular_file(ec) && (ToLowerAscii(entry.path().extension().string()) == ".ps2"))
+			{
+				ps2Files.push_back(entry.path());
+			}
+		}
+		if(!ps2Files.empty())
+		{
+			break;
+		}
+	}
+	if(ps2Files.empty())
+	{
+		return false;
+	}
+	std::sort(ps2Files.begin(), ps2Files.end());
+
+	//Do not hijack retail PS2 console ISOs that contain SYSTEM.CNF
+	try
+	{
+		auto opticalMedia = DiskUtils::CreateOpticalMediaFromPath(isoPath);
+		auto fileSystem = opticalMedia->GetFileSystem();
+		if(fileSystem && fileSystem->Open("SYSTEM.CNF"))
+		{
+			return false;
+		}
+	}
+	catch(...)
+	{
+		return false;
+	}
+
+	//Parse valid PS2 Memory Card dongles in the sibling folder and extract their root filenames
+	static constexpr const char kMcMagic[] = "Sony PS2 Memory Card Format ";
+	struct PS2_DONGLE_CANDIDATE
+	{
+		fs::path path;
+		std::set<std::string> rootFilesLower;
+	};
+	std::vector<PS2_DONGLE_CANDIDATE> dongles;
+	for(const auto& ps2Path : ps2Files)
+	{
+		try
+		{
+			auto stream = Framework::CreateInputStdStream(ps2Path.native());
+			const uint64 len = stream.GetLength();
+			if((len < sizeof(CMcDumpReader::HEADER)) || (len > (64ULL * 1024 * 1024))) continue;
+			std::vector<uint8> data(static_cast<size_t>(len));
+			if(stream.Read(data.data(), len) != len) continue;
+			if(std::memcmp(data.data(), kMcMagic, sizeof(kMcMagic) - 1) != 0) continue;
+
+			Framework::CPtrStream ptrStream(data.data(), data.size());
+			CMcDumpReader reader(ptrStream);
+			auto rootDir = reader.ReadRootDirectory();
+			PS2_DONGLE_CANDIDATE cand;
+			cand.path = ps2Path;
+			for(const auto& dirEntry : rootDir)
+			{
+				if(dirEntry.mode & CMcDumpReader::DF_DIRECTORY) continue;
+				cand.rootFilesLower.insert(ToLowerAscii(dirEntry.name));
+			}
+			if(!cand.rootFilesLower.empty())
+			{
+				dongles.push_back(std::move(cand));
+			}
+		}
+		catch(...)
+		{
+		}
+	}
+	if(dongles.empty())
+	{
+		return false;
+	}
+
+	//Match against known sys246 arcade definitions by boot executable (e.g. ac0:SE2LOAD)
+	auto arcadeDefsPath = Framework::PathUtils::GetAppResourcesPath() / "arcadedefs";
+	if(!fs::exists(arcadeDefsPath, ec) || !fs::is_directory(arcadeDefsPath, ec))
+	{
+		return false;
+	}
+
+	const std::string contextHint = ToLowerAscii(parentDir.filename().string() + " " + isoPath.filename().string());
+	bool foundMatch = false;
+	ARCADE_MACHINE_DEF bestDef;
+	fs::path bestDonglePath;
+	int bestScore = -1;
+
+	for(const auto& entry : fs::directory_iterator(arcadeDefsPath, ec))
+	{
+		if(ec) break;
+		if(!entry.is_regular_file(ec) || (entry.path().extension() != ".arcadedef")) continue;
+		try
+		{
+			auto def = ReadArcadeMachineDefinition(entry.path());
+			if(!def.parent.empty())
+			{
+				auto parentDefPath = arcadeDefsPath / (def.parent + ".arcadedef");
+				if(fs::exists(parentDefPath, ec))
+				{
+					ApplyParentDefValues(def, ReadArcadeMachineDefinition(parentDefPath));
+				}
+			}
+			if((def.driver != ARCADE_MACHINE_DEF::DRIVER::NAMCO_SYSTEM_246) || def.boot.empty())
+			{
+				continue;
+			}
+			std::string bootFile = def.boot;
+			if(auto colonPos = bootFile.rfind(':'); colonPos != std::string::npos)
+			{
+				bootFile = bootFile.substr(colonPos + 1);
+			}
+			while(!bootFile.empty() && (bootFile.front() == '/' || bootFile.front() == '\\'))
+			{
+				bootFile.erase(bootFile.begin());
+			}
+			const std::string bootLower = ToLowerAscii(bootFile);
+			if(bootLower.empty()) continue;
+
+			for(const auto& dongle : dongles)
+			{
+				if(dongle.rootFilesLower.find(bootLower) == dongle.rootFilesLower.end()) continue;
+				const std::string idLower = ToLowerAscii(def.id);
+				const std::string dongleHint = contextHint + " " + ToLowerAscii(dongle.path.filename().string());
+				int score = 100 - static_cast<int>(idLower.size());
+				if(dongleHint.find(idLower) != std::string::npos)
+				{
+					score = 1000 + static_cast<int>(idLower.size());
+				}
+				if(!foundMatch || (score > bestScore))
+				{
+					foundMatch = true;
+					bestScore = score;
+					bestDef = std::move(def);
+					bestDonglePath = dongle.path;
+				}
+			}
+		}
+		catch(...)
+		{
+		}
+	}
+
+	if(!foundMatch)
+	{
+		return false;
+	}
+
+	bestDef.explicitCdvdPath = isoPath;
+	bestDef.explicitDonglePath = bestDonglePath;
+	BootArcadeMachineDef(virtualMachine, bestDef);
+	return true;
 }
