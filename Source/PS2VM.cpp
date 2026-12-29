@@ -102,6 +102,7 @@ CPS2VM::CPS2VM()
 	Framework::PathUtils::EnsurePathExists(GetStateDirectoryPath());
 
 	CAppConfig::GetInstance().RegisterPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
+	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
 	ReloadFrameRateLimit();
 
 	CAppConfig::GetInstance().RegisterPreferenceInteger(PREF_AUDIO_SPUBLOCKCOUNT, 100);
@@ -285,8 +286,9 @@ void CPS2VM::ReloadFrameRateLimit()
 		hRefreshRate = m_ee->m_gs->GetCrtHSyncFrequency();
 		vRefreshRate = m_ee->m_gs->GetCrtFrameRate();
 	}
-	bool limitFrameRate = CAppConfig::GetInstance().GetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE);
-	m_frameLimiter.SetFrameRate(limitFrameRate ? vRefreshRate : 0);
+	// Always enforce video refresh rate cap (netplay pacing & replay speed require an active limiter;
+	// headless/fast extensions still bypass via ShouldSkipFrameLimit()).
+	m_frameLimiter.SetFrameRate(vRefreshRate);
 
 	//At 1x scale, IOP runs 8 times slower than EE
 	uint32 eeFreqScaled = PS2::EE_CLOCK_FREQ * m_eeFreqScaleNumerator / m_eeFreqScaleDenominator;

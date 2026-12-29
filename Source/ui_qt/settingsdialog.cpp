@@ -29,6 +29,7 @@ SettingsDialog::SettingsDialog(QWidget* parent, CPS2VM* virtualMachine)
 
 	//Not needed, as it can be set in the ui editor, but left for ease of ui edit.
 	ui->stackedWidget->setCurrentIndex(0);
+	ui->checkBox_limitFrameRate->hide();
 
 	ui->lineEdit_arcadeIOServerPort->setValidator(new QIntValidator(0, 65535, this));
 
@@ -189,7 +190,8 @@ void SettingsDialog::on_comboBox_system_language_currentIndexChanged(int index)
 
 void SettingsDialog::on_checkBox_limitFrameRate_clicked(bool checked)
 {
-	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, checked);
+	(void)checked;
+	CAppConfig::GetInstance().SetPreferenceBoolean(PREF_PS2_LIMIT_FRAMERATE, true);
 }
 
 void SettingsDialog::on_checkBox_showEECPUUsage_clicked(bool checked)
