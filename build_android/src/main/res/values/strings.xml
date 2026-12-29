@@ -89,7 +89,7 @@
 	<string name="pref_emu_video_force_bilinear_title">Force Bilinear Filtering</string>
 	<string name="pref_emu_video_force_bilinear_summary">Forces usage of bilinear filtering on all textures</string>
 
-	<string name="pref_emu_video_visual_enhancement_title">Visual Enhancement (Modern Arcade)</string>
+	<string name="pref_emu_video_visual_enhancement_title">Enhanced Lighting &amp; Shadows</string>
 	<string name="pref_emu_video_visual_enhancement_summary">Adds bloom glow, ambient occlusion, deeper contrast, and vibrance</string>
 
 	<string name="pref_emu_video_hd_textures_title">Use HD Textures</string>

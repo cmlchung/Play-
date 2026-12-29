@@ -424,7 +424,7 @@
        <item>
         <widget class="QCheckBox" name="checkBox_visual_enhancement">
          <property name="text">
-          <string>Visual Enhancement (Modern Arcade)</string>
+          <string>Enhanced Lighting &amp;&amp; Shadows</string>
          </property>
         </widget>
        </item>
