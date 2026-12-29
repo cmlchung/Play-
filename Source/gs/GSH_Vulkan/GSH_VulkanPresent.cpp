@@ -2441,12 +2441,11 @@ Framework::Vulkan::CShaderModule CPresent::CreateBloomFragmentShader(uint32 mode
 			auto bl = avg->z();
 			auto luma = (r * NewFloat(b, 0.2126f)) + (g * NewFloat(b, 0.7152f)) + (bl * NewFloat(b, 0.0722f));
 			auto maxC = maxF(r, maxF(g, bl));
-			auto minC = minF(r, minF(g, bl));
-			auto chroma = maxC - minC;
 
-			auto energy = (luma * NewFloat(b, 0.45f)) + (maxC * NewFloat(b, 0.55f)) + (chroma * NewFloat(b, 0.18f));
-			auto thresh = NewFloat(b, 0.68f);
-			auto knee = NewFloat(b, 0.16f);
+			// Luminance-weighted bright-pass so emissives (sabers, thrusters, explosions) bloom without washing out blue skies
+			auto energy = (luma * NewFloat(b, 0.75f)) + (maxC * NewFloat(b, 0.25f));
+			auto thresh = NewFloat(b, 0.78f);
+			auto knee = NewFloat(b, 0.12f);
 			auto soft = clampF((energy - thresh) + knee, zero, knee * NewFloat(b, 2.0f));
 			auto softCurve = (soft * soft) / ((knee * NewFloat(b, 4.0f)) + NewFloat(b, 1e-5f));
 			auto contrib = maxF(softCurve, energy - thresh) / maxF(energy, NewFloat(b, 1e-4f));

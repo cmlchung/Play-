@@ -747,11 +747,10 @@ Framework::OpenGl::ProgramPtr CGSH_OpenGL::GeneratePresentProgram()
 		shaderBuilder << "{" << std::endl;
 		shaderBuilder << "	float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));" << std::endl;
 		shaderBuilder << "	float maxC = max(rgb.r, max(rgb.g, rgb.b));" << std::endl;
-		shaderBuilder << "	float minC = min(rgb.r, min(rgb.g, rgb.b));" << std::endl;
-		shaderBuilder << "	float energy = 0.45 * luma + 0.55 * maxC + 0.18 * (maxC - minC);" << std::endl;
-		shaderBuilder << "	float soft = clamp(energy - 0.52, 0.0, 0.32);" << std::endl;
-		shaderBuilder << "	soft = (soft * soft) / 0.64;" << std::endl;
-		shaderBuilder << "	float contrib = max(soft, energy - 0.68) / max(energy, 1e-4);" << std::endl;
+		shaderBuilder << "	float energy = 0.75 * luma + 0.25 * maxC;" << std::endl;
+		shaderBuilder << "	float soft = clamp(energy - 0.66, 0.0, 0.24);" << std::endl;
+		shaderBuilder << "	soft = (soft * soft) / 0.48;" << std::endl;
+		shaderBuilder << "	float contrib = max(soft, energy - 0.78) / max(energy, 1e-4);" << std::endl;
 		shaderBuilder << "	vec3 b = clamp(rgb * contrib, 0.0, 1.0);" << std::endl;
 		shaderBuilder << "	float bl = dot(b, vec3(0.2126, 0.7152, 0.0722));" << std::endl;
 		shaderBuilder << "	return clamp(vec3(bl) + (b - vec3(bl)) * 1.35, 0.0, 1.0);" << std::endl;
