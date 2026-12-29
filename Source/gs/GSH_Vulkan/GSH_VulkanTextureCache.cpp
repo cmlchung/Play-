@@ -375,6 +375,33 @@ namespace
 			try
 			{
 				auto stream = Framework::CreateInputStdStream(path.native());
+				stream.Seek(0, Framework::STREAM_SEEK_END);
+				const uint64 sz = stream.Tell();
+				if(sz < 24 || sz > (64ULL * 1024 * 1024))
+				{
+					return false;
+				}
+				stream.Seek(0, Framework::STREAM_SEEK_SET);
+				uint8 hdr[24] = {};
+				if(stream.Read(hdr, sizeof(hdr)) != sizeof(hdr))
+				{
+					return false;
+				}
+				static const uint8 kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+				if(std::memcmp(hdr, kPngSig, sizeof(kPngSig)) != 0 ||
+				   hdr[12] != 'I' || hdr[13] != 'H' || hdr[14] != 'D' || hdr[15] != 'R')
+				{
+					return false;
+				}
+				const uint32 ihdrW = (static_cast<uint32>(hdr[16]) << 24) | (static_cast<uint32>(hdr[17]) << 16) |
+				                     (static_cast<uint32>(hdr[18]) << 8) | static_cast<uint32>(hdr[19]);
+				const uint32 ihdrH = (static_cast<uint32>(hdr[20]) << 24) | (static_cast<uint32>(hdr[21]) << 16) |
+				                     (static_cast<uint32>(hdr[22]) << 8) | static_cast<uint32>(hdr[23]);
+				if((ihdrW < 8) || (ihdrH < 8) || (ihdrW > maxDim) || (ihdrH > maxDim))
+				{
+					return false;
+				}
+				stream.Seek(0, Framework::STREAM_SEEK_SET);
 				bmp = Framework::CPNG::ReadBitmap(stream);
 			}
 			catch(...)

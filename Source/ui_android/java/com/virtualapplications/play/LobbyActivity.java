@@ -74,6 +74,8 @@ public class LobbyActivity extends AppCompatActivity
 	private static final String HD_PACK_LATEST_RELEASE_API = "https://api.github.com/repos/" + HD_PACK_GITHUB_REPO + "/releases/latest";
 	private static final String HD_PACK_RELEASE_DOWNLOAD_PREFIX = "https://github.com/" + HD_PACK_GITHUB_REPO + "/releases/download/";
 	private static final long HD_PACK_MAX_BYTES = 1024L * 1024L * 1024L;
+	private static final long HD_PACK_MAX_EXTRACTED_BYTES = 2L * 1024L * 1024L * 1024L;
+	private static final int HD_PACK_MAX_FILES = 5000;
 	private static final String PREF_LOBBY_NAME = "gsd_lobby_name";
 	private static final String PREF_LOBBY_IP = "gsd_lobby_ip";
 	private static final String PREF_LOBBY_GAME = "gsd_lobby_game";
@@ -2144,17 +2146,27 @@ public class LobbyActivity extends AppCompatActivity
 			char c = url.charAt(i);
 			if(Character.isWhitespace(c) || c < 32) return false;
 		}
-		Uri uri = Uri.parse(url);
-		if(!"https".equalsIgnoreCase(uri.getScheme())) return false;
-		String host = uri.getHost();
-		if(host == null) return false;
-		String lower = host.toLowerCase(java.util.Locale.US);
-		if("github.com".equals(lower))
+		try
 		{
-			return url.startsWith(HD_PACK_RELEASE_DOWNLOAD_PREFIX);
+			URL parsed = new URL(url);
+			if(!"https".equalsIgnoreCase(parsed.getProtocol())) return false;
+			if(parsed.getUserInfo() != null) return false;
+			int port = parsed.getPort();
+			if(port != -1 && port != 443) return false;
+			String host = parsed.getHost();
+			if(host == null || host.isEmpty()) return false;
+			String lower = host.toLowerCase(java.util.Locale.US);
+			if("github.com".equals(lower))
+			{
+				return url.startsWith(HD_PACK_RELEASE_DOWNLOAD_PREFIX);
+			}
+			return "objects.githubusercontent.com".equals(lower)
+					|| "release-assets.githubusercontent.com".equals(lower);
 		}
-		return "objects.githubusercontent.com".equals(lower)
-				|| "release-assets.githubusercontent.com".equals(lower);
+		catch(Exception e)
+		{
+			return false;
+		}
 	}
 
 	private JSONObject fetchLatestHdPackReleaseSync() throws Exception
@@ -2269,6 +2281,7 @@ public class LobbyActivity extends AppCompatActivity
 		}
 		String destCanon = destDir.getCanonicalPath() + File.separator;
 		int extracted = 0;
+		long totalWritten = 0L;
 		byte[] buf = new byte[65536];
 		try(ZipInputStream zis = new ZipInputStream(new FileInputStream(zipFile)))
 		{
@@ -2276,15 +2289,20 @@ public class LobbyActivity extends AppCompatActivity
 			while((entry = zis.getNextEntry()) != null)
 			{
 				String name = entry.getName();
-				if(name == null || name.isEmpty() || name.startsWith("/") || name.startsWith("\\") || name.contains(".."))
+				if(name == null || name.isEmpty() || name.startsWith("/") || name.startsWith("\\")
+						|| name.contains("..") || name.contains(":"))
 				{
 					throw new IllegalArgumentException("Unsafe zip entry path: " + name);
 				}
 				if(entry.isDirectory()) continue;
 				String lower = name.toLowerCase(java.util.Locale.US);
-				boolean isMeta = lower.equals("pack_info.json") || lower.endsWith("/pack_info.json");
+				boolean isMeta = lower.equals("pack_info.json");
 				boolean isTex = lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg");
 				if(!isMeta && !isTex) continue;
+				if(isTex && extracted >= HD_PACK_MAX_FILES)
+				{
+					throw new IllegalArgumentException("HD Texture Pack exceeds maximum allowed file count.");
+				}
 
 				File outFile = new File(destDir, name).getCanonicalFile();
 				if(!outFile.getPath().startsWith(destCanon))
@@ -2298,6 +2316,11 @@ public class LobbyActivity extends AppCompatActivity
 					int n;
 					while((n = zis.read(buf)) > 0)
 					{
+						totalWritten += n;
+						if(totalWritten > HD_PACK_MAX_EXTRACTED_BYTES)
+						{
+							throw new IllegalArgumentException("HD Texture Pack decompressed size exceeds maximum allowed limit.");
+						}
 						fos.write(buf, 0, n);
 					}
 				}
@@ -2397,13 +2420,14 @@ public class LobbyActivity extends AppCompatActivity
 					}
 				}
 
-				if(expectedSha256 != null && !expectedSha256.isEmpty())
+				if(expectedSha256 == null || expectedSha256.isEmpty())
 				{
-					String actual = bytesToHex(sha256.digest());
-					if(!MessageDigest.isEqual(actual.getBytes(StandardCharsets.US_ASCII), expectedSha256.getBytes(StandardCharsets.US_ASCII)))
-					{
-						throw new RuntimeException("Downloaded HD Texture Pack failed SHA-256 verification.");
-					}
+					throw new RuntimeException("HD Texture Pack release is missing a SHA-256 integrity digest.");
+				}
+				String actual = bytesToHex(sha256.digest());
+				if(!MessageDigest.isEqual(actual.getBytes(StandardCharsets.US_ASCII), expectedSha256.getBytes(StandardCharsets.US_ASCII)))
+				{
+					throw new RuntimeException("Downloaded HD Texture Pack failed SHA-256 verification.");
 				}
 
 				emitTexturePackStatus("installing", 100, "Extracting v" + ver + "...", null, null);
@@ -2625,17 +2649,27 @@ public class LobbyActivity extends AppCompatActivity
 			char c = url.charAt(i);
 			if(Character.isWhitespace(c) || c < 32) return false;
 		}
-		Uri uri = Uri.parse(url);
-		if(!"https".equalsIgnoreCase(uri.getScheme())) return false;
-		String host = uri.getHost();
-		if(host == null) return false;
-		String lower = host.toLowerCase(java.util.Locale.US);
-		if("github.com".equals(lower))
+		try
 		{
-			return url.startsWith(GITHUB_RELEASE_DOWNLOAD_PREFIX);
+			URL parsed = new URL(url);
+			if(!"https".equalsIgnoreCase(parsed.getProtocol())) return false;
+			if(parsed.getUserInfo() != null) return false;
+			int port = parsed.getPort();
+			if(port != -1 && port != 443) return false;
+			String host = parsed.getHost();
+			if(host == null || host.isEmpty()) return false;
+			String lower = host.toLowerCase(java.util.Locale.US);
+			if("github.com".equals(lower))
+			{
+				return url.startsWith(GITHUB_RELEASE_DOWNLOAD_PREFIX);
+			}
+			return "objects.githubusercontent.com".equals(lower)
+					|| "release-assets.githubusercontent.com".equals(lower);
 		}
-		return "objects.githubusercontent.com".equals(lower)
-				|| "release-assets.githubusercontent.com".equals(lower);
+		catch(Exception e)
+		{
+			return false;
+		}
 	}
 
 	private static String parseSha256Digest(String raw)
