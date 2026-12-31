@@ -269,6 +269,11 @@ CGSHandler::PRESENTATION_VIEWPORT CGSHandler::GetPresentationViewport() const
 
 void CGSHandler::SaveState(Framework::CZipArchiveWriter& archive)
 {
+	if(m_writeBufferSize > 0)
+	{
+		ProcessWriteBuffer(nullptr);
+		FlushWriteBuffer();
+	}
 	SendGSCall([&]() { SyncMemoryCache(); }, true);
 
 	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_RAM, GetRam(), RAMSIZE));
@@ -425,6 +430,15 @@ void CGSHandler::SetVBlank()
 
 void CGSHandler::SetVBlankNoFlip()
 {
+	// Guard against REGISTERWRITEBUFFER_SIZE overflow during long render-skipped runs
+	// (e.g. headless bots or long fast-forwards): drain & rotate the write buffer without
+	// flipping so GS texture uploads (BITBLTBUF/TRXDIR) are never silently dropped.
+	if(m_writeBufferSize >= (REGISTERWRITEBUFFER_SIZE / 2))
+	{
+		ProcessWriteBuffer(nullptr);
+		Finish();
+	}
+
 	std::lock_guard registerMutexLock(m_registerMutex);
 	m_nCSR |= CSR_VSYNC_INT;
 	NotifyEvent(CSR_VSYNC_INT);
