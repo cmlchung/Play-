@@ -428,17 +428,23 @@ void CGSHandler::SetVBlank()
 	NotifyEvent(CSR_VSYNC_INT);
 }
 
-void CGSHandler::SetVBlankNoFlip()
+bool CGSHandler::NeedsWriteBufferDrain() const
 {
-	// Guard against REGISTERWRITEBUFFER_SIZE overflow during long render-skipped runs
-	// (e.g. headless bots or long fast-forwards): drain & rotate the write buffer without
-	// flipping so GS texture uploads (BITBLTBUF/TRXDIR) are never silently dropped.
-	if(m_writeBufferSize >= (REGISTERWRITEBUFFER_SIZE / 2))
+	return m_writeBufferSize >= (REGISTERWRITEBUFFER_SIZE / 2);
+}
+
+void CGSHandler::DrainWriteBufferNoFlip()
+{
+	// Caller MUST have already synced VPU1 so no background thread is writing to m_currentWriteBuffer.
+	if(m_writeBufferSize > 0)
 	{
 		ProcessWriteBuffer(nullptr);
-		Finish();
+		Finish(true);
 	}
+}
 
+void CGSHandler::SetVBlankNoFlip()
+{
 	std::lock_guard registerMutexLock(m_registerMutex);
 	m_nCSR |= CSR_VSYNC_INT;
 	NotifyEvent(CSR_VSYNC_INT);

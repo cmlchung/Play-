@@ -891,6 +891,8 @@ public:
 	void SetHBlank();
 	void SetVBlank();
 	void SetVBlankNoFlip();
+	bool NeedsWriteBufferDrain() const;
+	void DrainWriteBufferNoFlip();
 	void ResetVBlank();
 
 	void FeedImageData(const void*, uint32);

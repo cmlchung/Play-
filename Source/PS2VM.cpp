@@ -1388,11 +1388,20 @@ void CPS2VM::EmuThread()
 									}
 									else
 									{
+										if(m_ee->m_gs->NeedsWriteBufferDrain())
+										{
+											m_ee->m_gs->DrainWriteBufferNoFlip();
+										}
 										m_ee->m_gs->SetVBlankNoFlip();
 									}
 								}
 								else
 								{
+									if(m_ee->m_gs->NeedsWriteBufferDrain())
+									{
+										m_ee->SyncVpu1();
+										m_ee->m_gs->DrainWriteBufferNoFlip();
+									}
 									m_ee->m_gs->SetVBlankNoFlip();
 								}
 							}
