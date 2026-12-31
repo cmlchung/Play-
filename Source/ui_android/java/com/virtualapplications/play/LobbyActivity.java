@@ -48,6 +48,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -132,8 +133,11 @@ public class LobbyActivity extends AppCompatActivity
 	private volatile long queueSenderId = 0;
 	private volatile JSONObject lastQueueAssign = null;
 	private volatile boolean queueSnapArmed = false;
+	private volatile String queueSnapArmBaseId = null;
 	private volatile String queueSnapUploadPath = null;
 	private volatile String queueSnapSocketId = null;
+	private volatile String queueCachedBaseId = null;
+	private final Object queueBaseLock = new Object();
 	private volatile String pendingSpectateCmd = null;
 	private volatile String selfMemberId = null;
 	private volatile String lastSpectateMetaPayload = "";
@@ -742,8 +746,10 @@ public class LobbyActivity extends AppCompatActivity
 			queueSenderId = 0;
 			lastQueueAssign = null;
 			queueSnapArmed = false;
+			queueSnapArmBaseId = null;
 			queueSnapUploadPath = null;
 			queueSnapSocketId = null;
+			queueCachedBaseId = null;
 			pendingSpectateCmd = null;
 		}
 		if(ds != null)
@@ -818,6 +824,13 @@ public class LobbyActivity extends AppCompatActivity
 
 	private void emitQueueClientState(String st, long senderId)
 	{
+		if("closed".equals(st) || "booting".equals(st))
+		{
+			synchronized(queueBaseLock)
+			{
+				queueCachedBaseId = null;
+			}
+		}
 		Socket s = socket;
 		if(s != null && s.connected() && currentRoomId != null)
 		{
@@ -881,7 +894,7 @@ public class LobbyActivity extends AppCompatActivity
 		if("HELLO".equals(kind))
 		{
 			emitQueueClientState("booting", sid);
-			if(queueSnapArmed) sendQueueControlCmd("SNAP_ARM 1");
+			if(queueSnapArmed) sendQueueControlCmd(formatSnapArmCmd());
 			String meta = lastSpectateMetaPayload;
 			if(meta != null && !meta.isEmpty()) sendQueueControlCmd("SPECTATE_META " + meta);
 		}
@@ -903,7 +916,7 @@ public class LobbyActivity extends AppCompatActivity
 			}
 			else
 			{
-				if(queueSnapArmed) sendQueueControlCmd("SNAP_ARM 1");
+				if(queueSnapArmed) sendQueueControlCmd(formatSnapArmCmd());
 				String meta = lastSpectateMetaPayload;
 				if(meta != null && !meta.isEmpty()) sendQueueControlCmd("SPECTATE_META " + meta);
 			}
@@ -914,7 +927,7 @@ public class LobbyActivity extends AppCompatActivity
 			String slot = kv.containsKey("slot") ? kv.get("slot") : "?";
 			emitQueueClientState("active", sid);
 			emitStatusText("Active in Cab " + slot + " — press Start to challenge!");
-			if(queueSnapArmed) sendQueueControlCmd("SNAP_ARM 1");
+			if(queueSnapArmed) sendQueueControlCmd(formatSnapArmCmd());
 			String meta = lastSpectateMetaPayload;
 			if(meta != null && !meta.isEmpty()) sendQueueControlCmd("SPECTATE_META " + meta);
 		}
@@ -1063,12 +1076,101 @@ public class LobbyActivity extends AppCompatActivity
 		return rel != null && rel.matches("^/queue-snap/[0-9a-fA-F]{16}$");
 	}
 
+	private static boolean isValidBaseSnapPath(String rel)
+	{
+		return rel != null && rel.matches("^/queue-snap/[0-9a-fA-F]{16}\\?role=base$");
+	}
+
+	private static boolean isValidBaseId(String id)
+	{
+		return id != null && id.matches("^[0-9a-fA-F]{16}$");
+	}
+
+	private String formatSnapArmCmd()
+	{
+		if(!queueSnapArmed) return "SNAP_ARM 0";
+		String bid = queueSnapArmBaseId;
+		return isValidBaseId(bid) ? ("SNAP_ARM 1 " + bid.toLowerCase(Locale.US)) : "SNAP_ARM 1";
+	}
+
+	private boolean ensureSnapBaseSync(String baseId, String baseRel, String sockId)
+	{
+		if(!isValidBaseId(baseId) || !isValidBaseSnapPath(baseRel) || sockId == null || sockId.isEmpty() || BuildConfig.LOBBY_SERVER_URL == null)
+		{
+			return false;
+		}
+		String normId = baseId.toLowerCase(Locale.US);
+		synchronized(queueBaseLock)
+		{
+			if(normId.equals(queueCachedBaseId)) return true;
+			HttpURLConnection conn = null;
+			File outFile = new File(getCacheDir(), "gsd_base_" + normId + ".st");
+			try
+			{
+				String baseUrl = BuildConfig.LOBBY_SERVER_URL.replaceAll("/+$", "");
+				conn = (HttpURLConnection)new URL(baseUrl + baseRel).openConnection();
+				conn.setRequestMethod("GET");
+				conn.setConnectTimeout(10000);
+				conn.setReadTimeout(30000);
+				conn.setRequestProperty("X-Lobby-Token", BuildConfig.LOBBY_SECRET);
+				conn.setRequestProperty("X-Socket-Id", sockId);
+				if(conn.getResponseCode() != 200) return false;
+				long contentLen = conn.getContentLengthLong();
+				final long maxSnapBytes = 32L * 1024L * 1024L;
+				if(contentLen > maxSnapBytes) return false;
+				long total = 0;
+				boolean tooLarge = false;
+				try(InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(outFile))
+				{
+					byte[] buf = new byte[32768];
+					int n;
+					while((n = in.read(buf)) > 0)
+					{
+						total += n;
+						if(total > maxSnapBytes)
+						{
+							tooLarge = true;
+							break;
+						}
+						out.write(buf, 0, n);
+					}
+				}
+				if(tooLarge || total == 0 || (contentLen > 0 && total != contentLen))
+				{
+					try { outFile.delete(); } catch(Exception ignored) {}
+					return false;
+				}
+				queueCachedBaseId = normId;
+				sendQueueControlCmd("SNAP_BASE " + normId + " " + outFile.getAbsolutePath());
+				return true;
+			}
+			catch(Exception ignored)
+			{
+				try { outFile.delete(); } catch(Exception ignored2) {}
+				return false;
+			}
+			finally
+			{
+				if(conn != null) conn.disconnect();
+			}
+		}
+	}
+
 	private void uploadQueueSnapshotAsync(String localPath, Map<String, String> kv)
 	{
 		String rel = queueSnapUploadPath;
 		Socket s = socket;
 		String sockId = (queueSnapSocketId != null && !queueSnapSocketId.isEmpty()) ? queueSnapSocketId : (s != null ? s.id() : null);
 		if(!isValidSnapPath(rel) || sockId == null || sockId.isEmpty() || BuildConfig.LOBBY_SERVER_URL == null) return;
+		boolean isDelta = "1".equals(kv.get("delta"));
+		String baseId = kv.getOrDefault("baseId", "");
+		if(!isDelta && isValidBaseId(baseId))
+		{
+			synchronized(queueBaseLock)
+			{
+				queueCachedBaseId = baseId.toLowerCase(Locale.US);
+			}
+		}
 
 		new Thread(() -> {
 			File f = new File(localPath);
@@ -1083,12 +1185,14 @@ public class LobbyActivity extends AppCompatActivity
 						+ "&fed0=" + kv.getOrDefault("fed0", "0")
 						+ "&fed1=" + kv.getOrDefault("fed1", "0")
 						+ "&fed2=" + kv.getOrDefault("fed2", "0")
-						+ "&fed3=" + kv.getOrDefault("fed3", "0");
+						+ "&fed3=" + kv.getOrDefault("fed3", "0")
+						+ "&delta=" + (isDelta ? "1" : "0")
+						+ (isValidBaseId(baseId) ? ("&baseId=" + baseId.toLowerCase(Locale.US)) : "");
 				conn = (HttpURLConnection)new URL(base + rel + "?" + qs).openConnection();
 				conn.setRequestMethod("PUT");
 				conn.setDoOutput(true);
 				conn.setConnectTimeout(10000);
-				conn.setReadTimeout(15000);
+				conn.setReadTimeout(30000);
 				conn.setRequestProperty("Content-Type", "application/octet-stream");
 				conn.setRequestProperty("X-Lobby-Token", BuildConfig.LOBBY_SECRET);
 				conn.setRequestProperty("X-Socket-Id", sockId);
@@ -1118,8 +1222,19 @@ public class LobbyActivity extends AppCompatActivity
 		String sockId = !srvSid.isEmpty() ? srvSid : (s != null ? s.id() : null);
 		if(!isValidSnapPath(rel) || sockId == null || sockId.isEmpty() || BuildConfig.LOBBY_SERVER_URL == null) return;
 
+		boolean isDelta = data.optBoolean("isDelta", false);
+		String baseId = data.optString("baseId", "").toLowerCase(Locale.US);
+		String baseRel = data.optString("baseSnapPath", "");
+
 		final long maxSnapBytes = 32L * 1024L * 1024L;
 		new Thread(() -> {
+			Thread baseThread = null;
+			final boolean[] baseOk = {true};
+			if(isDelta && isValidBaseId(baseId) && !baseId.equals(queueCachedBaseId) && isValidBaseSnapPath(baseRel))
+			{
+				baseThread = new Thread(() -> baseOk[0] = ensureSnapBaseSync(baseId, baseRel, sockId), "QueueSnapBaseDl");
+				baseThread.start();
+			}
 			HttpURLConnection conn = null;
 			try
 			{
@@ -1127,7 +1242,7 @@ public class LobbyActivity extends AppCompatActivity
 				conn = (HttpURLConnection)new URL(base + rel).openConnection();
 				conn.setRequestMethod("GET");
 				conn.setConnectTimeout(10000);
-				conn.setReadTimeout(15000);
+				conn.setReadTimeout(30000);
 				conn.setRequestProperty("X-Lobby-Token", BuildConfig.LOBBY_SECRET);
 				conn.setRequestProperty("X-Socket-Id", sockId);
 				if(conn.getResponseCode() != 200) return;
@@ -1152,10 +1267,26 @@ public class LobbyActivity extends AppCompatActivity
 						out.write(buf, 0, n);
 					}
 				}
-				if(tooLarge || total == 0)
+				if(tooLarge || total == 0 || (contentLen > 0 && total != contentLen))
 				{
 					try { outFile.delete(); } catch(Exception ignored) {}
 					return;
+				}
+				if(baseThread != null)
+				{
+					baseThread.join(30000);
+					if(!baseOk[0])
+					{
+						try { outFile.delete(); } catch(Exception ignored) {}
+						return;
+					}
+				}
+				if(!isDelta && isValidBaseId(baseId))
+				{
+					synchronized(queueBaseLock)
+					{
+						queueCachedBaseId = baseId;
+					}
 				}
 				int shadowSlot = data.optInt("shadowSlot", 0);
 				int shadowCab = data.optInt("shadowCab", 0);
@@ -3397,7 +3528,15 @@ public class LobbyActivity extends AppCompatActivity
 				queueSnapUploadPath = d.optString("snapPath", "");
 				String sidStr = d.optString("socketId", "");
 				if(!sidStr.isEmpty()) queueSnapSocketId = sidStr;
-				sendQueueControlCmd("SNAP_ARM " + (queueSnapArmed ? "1" : "0"));
+				String baseId = d.optString("baseId", "").toLowerCase(Locale.US);
+				String baseRel = d.optString("baseSnapPath", "");
+				queueSnapArmBaseId = (queueSnapArmed && isValidBaseId(baseId)) ? baseId : null;
+				sendQueueControlCmd(formatSnapArmCmd());
+				if(queueSnapArmed && isValidBaseId(baseId) && !baseId.equals(queueCachedBaseId) && isValidBaseSnapPath(baseRel))
+				{
+					String useSid = (queueSnapSocketId != null && !queueSnapSocketId.isEmpty()) ? queueSnapSocketId : s.id();
+					new Thread(() -> ensureSnapBaseSync(baseId, baseRel, useSid), "QueueSnapBasePrefetch").start();
+				}
 			}
 		});
 

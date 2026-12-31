@@ -20,6 +20,7 @@ CAcRam::CAcRam(CIopBios& bios, uint8* iopRam)
     : m_bios(bios)
     , m_iopRam(iopRam)
 {
+	std::memset(m_extRam, 0, g_extRamSize);
 }
 
 std::string CAcRam::GetId() const
@@ -105,12 +106,24 @@ void CAcRam::Invoke(CMIPS& context, unsigned int functionId)
 
 void CAcRam::SaveState(Framework::CZipArchiveWriter& archive) const
 {
-	archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_EXTRAM_FILE, m_extRam, g_extRamSize));
+	if(m_extRamDirty)
+	{
+		archive.InsertFile(std::make_unique<CMemoryStateFile>(STATE_EXTRAM_FILE, m_extRam, g_extRamSize));
+	}
 }
 
 void CAcRam::LoadState(Framework::CZipArchiveReader& archive)
 {
-	archive.BeginReadFile(STATE_EXTRAM_FILE)->Read(m_extRam, g_extRamSize);
+	if(archive.GetFileHeader(STATE_EXTRAM_FILE) != nullptr)
+	{
+		archive.BeginReadFile(STATE_EXTRAM_FILE)->Read(m_extRam, g_extRamSize);
+		m_extRamDirty = true;
+	}
+	else if(m_extRamDirty)
+	{
+		std::memset(m_extRam, 0, g_extRamSize);
+		m_extRamDirty = false;
+	}
 }
 
 void CAcRam::Read(uint32 extRamAddr, uint8* buffer, uint32 size)
@@ -123,4 +136,8 @@ void CAcRam::Write(uint32 extRamAddr, const uint8* buffer, uint32 size)
 {
 	assert((extRamAddr + size) <= g_extRamSize);
 	memcpy(m_extRam + extRamAddr, buffer, size);
+	if(size > 0)
+	{
+		m_extRamDirty = true;
+	}
 }

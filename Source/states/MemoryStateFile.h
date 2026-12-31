@@ -22,6 +22,9 @@ public:
 	virtual ~CMemoryStateFile() = default;
 
 	void Write(Framework::CStream&) override;
+	bool CanWriteInParallel() const override { return m_size >= (256u * 1024u); }
+	const void* GetMemory() const { return m_ownedCopy.empty() ? m_memory : m_ownedCopy.data(); }
+	size_t GetSize() const { return m_size; }
 
 private:
 	static thread_local bool s_copyMemory;

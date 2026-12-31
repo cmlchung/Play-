@@ -1382,8 +1382,19 @@ void CPS2VM::EmuThread()
 								if(!m_extension->IsRenderSkipped(m_ee->m_ram))
 								{
 									m_ee->SyncVpu1();
+									if(!m_fastStepMode)
+									{
+										m_ee->m_gs->SetVBlank();
+									}
+									else
+									{
+										m_ee->m_gs->SetVBlankNoFlip();
+									}
 								}
-								m_ee->m_gs->SetVBlankNoFlip();
+								else
+								{
+									m_ee->m_gs->SetVBlankNoFlip();
+								}
 							}
 							else if(m_extension->ConsumeSuppressFlip())
 							{

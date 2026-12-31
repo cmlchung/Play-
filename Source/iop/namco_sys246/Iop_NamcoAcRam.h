@@ -29,6 +29,7 @@ namespace Iop
 			//TODO: Make this configurable per game
 			static constexpr uint32 g_extRamSize = 0x6000000;
 			uint8 m_extRam[g_extRamSize];
+			bool m_extRamDirty = false;
 			uint8* m_iopRam = nullptr;
 		};
 	}
