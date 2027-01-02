@@ -43,7 +43,7 @@ project.ext {
 			?: "").toString()
 	lobbyClientDir = file(project.findProperty("LOBBY_CLIENT_DIR") ?: "../deps/gsd-lobby-client")
 	lobbyClientPy = new File(lobbyClientDir, "client.py")
-	lobbyClientVersion = "1.1.4"
+	lobbyClientVersion = "1.1.5"
 	if(lobbyClientPy.exists()) {
 		def verMatcher = (lobbyClientPy.getText("UTF-8") =~ /APP_VERSION\s*=\s*"([^"]+)"/)
 		if(verMatcher.find()) {
