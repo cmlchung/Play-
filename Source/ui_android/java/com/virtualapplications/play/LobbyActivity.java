@@ -130,6 +130,8 @@ public class LobbyActivity extends AppCompatActivity
 	private volatile String queueCurrentMode = null;
 	private volatile int queueCurrentSlot = 1;
 	private volatile String queueCurrentGame = null;
+	private volatile String lastLaunchedLobbyGame = null;
+	private volatile boolean lastLaunchModifiedBackupRam = false;
 	private volatile long queueSenderId = 0;
 	private volatile JSONObject lastQueueAssign = null;
 	private volatile boolean queueSnapArmed = false;
@@ -225,15 +227,50 @@ public class LobbyActivity extends AppCompatActivity
 		webView.loadUrl(allowedEntryUrl);
 	}
 
+	private void clearLobbyLaunchStateIfIdle()
+	{
+		if(EmulatorActivity.isRunning()) return;
+		final String gameToReset;
+		final boolean resetBackupRam;
+		synchronized(queueCtrlLock)
+		{
+			if(EmulatorActivity.isRunning() || lastLaunchedLobbyGame == null) return;
+			gameToReset = lastLaunchedLobbyGame;
+			resetBackupRam = lastLaunchModifiedBackupRam;
+			lastLaunchedLobbyGame = null;
+			lastLaunchModifiedBackupRam = false;
+		}
+		try
+		{
+			SettingsManager.setPreferenceString("ps2.arcade.ethernet.target", "");
+			SettingsManager.setPreferenceBoolean("ps2.arcade.ethernet.standby", false);
+			SettingsManager.setPreferenceInteger("ps2.arcade.lobby.ctrlport", 0);
+			SettingsManager.setPreferenceString("ps2.arcade.lobby.ctrltoken", "");
+			SettingsManager.setPreferenceString("ps2.arcade.lobby.names", "");
+			SettingsManager.setPreferenceInteger("ps2.arcade.lockstep.delay", 0);
+			SettingsManager.setPreferenceString("ps2.arcade.replay.playpath", "");
+			SettingsManager.save();
+			if(resetBackupRam)
+			{
+				LobbyRomUtils.restoreBackupRam(gameToReset);
+			}
+		}
+		catch(Exception ignored)
+		{
+		}
+	}
+
 	@Override
 	protected void onResume()
 	{
 		super.onResume();
 		inForeground = true;
-		if(!destroyed && queueCurrentGame != null && !EmulatorActivity.isRunning())
+		if(!destroyed && !EmulatorActivity.isRunning() && (queueCurrentGame != null || lastLaunchedLobbyGame != null))
 		{
 			executor.execute(() -> {
-				if(destroyed || EmulatorActivity.isRunning() || queueCurrentGame == null) return;
+				if(destroyed || EmulatorActivity.isRunning()) return;
+				clearLobbyLaunchStateIfIdle();
+				if(queueCurrentGame == null) return;
 				long sid;
 				synchronized(queueCtrlLock)
 				{
@@ -280,6 +317,7 @@ public class LobbyActivity extends AppCompatActivity
 			p2pProber.stop();
 		}
 		stopQueueControl();
+		clearLobbyLaunchStateIfIdle();
 		disconnectSocketInternal();
 		executor.shutdownNow();
 		updateExecutor.shutdownNow();
@@ -677,6 +715,11 @@ public class LobbyActivity extends AppCompatActivity
 				}
 				applyReplaySavePrefs(gameId, expectedHash != null && !expectedHash.isEmpty() ? expectedHash : (romHash != null ? romHash : ""));
 				SettingsManager.save();
+				synchronized(queueCtrlLock)
+				{
+					lastLaunchedLobbyGame = gameId;
+					lastLaunchModifiedBackupRam = true;
+				}
 
 				JSONObject statusObj = new JSONObject();
 				statusObj.put("text", "Launching " + gameId + " (D" + damageLevel + "/" + timer + "s) as P" + slot + " -> " + targets);
@@ -1404,10 +1447,20 @@ public class LobbyActivity extends AppCompatActivity
 				if(delaySteps != null) SettingsManager.setPreferenceString("ps2.arcade.lockstep.steps", delaySteps);
 				applyReplaySavePrefs(gameId, expectedHash != null && !expectedHash.isEmpty() ? expectedHash : (romHash != null ? romHash : ""));
 				SettingsManager.save();
+				synchronized(queueCtrlLock)
+				{
+					lastLaunchedLobbyGame = gameId;
+					lastLaunchModifiedBackupRam = true;
+				}
 
 				queueCurrentMode = mode;
 				queueCurrentSlot = slot;
 				queueCurrentGame = gameId;
+				synchronized(queueCtrlLock)
+				{
+					lastLaunchedLobbyGame = gameId;
+					lastLaunchModifiedBackupRam = true;
+				}
 				queueCtrlPeer = null;
 				pendingSpectateCmd = null;
 				emitQueueClientState("booting", 0);
@@ -1939,6 +1992,11 @@ public class LobbyActivity extends AppCompatActivity
 					SettingsManager.setPreferenceString("ps2.arcade.replay.romhash", expectedHash);
 					SettingsManager.setPreferenceString("ps2.arcade.replay.playpath", replayFile.getCanonicalPath());
 					SettingsManager.save();
+					synchronized(queueCtrlLock)
+					{
+						lastLaunchedLobbyGame = gameId;
+						lastLaunchModifiedBackupRam = false;
+					}
 
 					emitStatusText("Playing replay (" + gameId + ")...");
 					final String arcadeDef = gameId + ".arcadedef";

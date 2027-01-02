@@ -485,9 +485,62 @@ public class LobbyRomUtils
 		}
 
 		File dest = new File(savesDir, gameId + ".backupram");
+		File bak = new File(savesDir, gameId + ".backupram.lobby_bak");
+		if(dest.isFile() && !bak.isFile())
+		{
+			copyFileBytes(dest, bak);
+		}
 		try(FileOutputStream fos = new FileOutputStream(dest))
 		{
 			fos.write(data);
+		}
+	}
+
+	private static void copyFileBytes(File src, File dst) throws IOException
+	{
+		byte[] buf = new byte[8192];
+		try(FileInputStream fis = new FileInputStream(src);
+		    FileOutputStream fos = new FileOutputStream(dst))
+		{
+			int n;
+			while((n = fis.read(buf)) > 0)
+			{
+				fos.write(buf, 0, n);
+			}
+		}
+	}
+
+	public static void restoreBackupRam(String gameId)
+	{
+		if(!isSupportedGame(gameId)) return;
+		File savesDir = new File(NativeInterop.getBaseDataPath(), "arcadesaves");
+		File dest = new File(savesDir, gameId + ".backupram");
+		File bak = new File(savesDir, gameId + ".backupram.lobby_bak");
+		if(bak.isFile())
+		{
+			try
+			{
+				copyFileBytes(bak, dest);
+				//noinspection ResultOfMethodCallIgnored
+				bak.delete();
+			}
+			catch(IOException ignored)
+			{
+			}
+			return;
+		}
+		if(!dest.isFile()) return;
+		long maxOffset = Math.max(BACKUPRAM_CABINET_ID_OFFSET, BACKUPRAM_CONN_NUM_OFFSET);
+		try(RandomAccessFile raf = new RandomAccessFile(dest, "rw"))
+		{
+			if(raf.length() <= maxOffset) return;
+			raf.seek(BACKUPRAM_CABINET_ID_OFFSET);
+			raf.write(0);
+			raf.seek(BACKUPRAM_CONN_NUM_OFFSET);
+			raf.write(0);
+		}
+		catch(IOException ignored)
+		{
 		}
 	}
 
